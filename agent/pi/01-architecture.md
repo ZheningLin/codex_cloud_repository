@@ -542,4 +542,4 @@ test("模型不断请求工具时恰好执行三轮", async () => {
 
 ---
 
-[上一节 · 课程总览](README.md) · [总览](README.md) · 下一节 · 第 03 讲（待发布）
+[上一节 · 课程总览](README.md) · [总览](README.md) · [下一节 · 第 03 讲](02-models.md#lesson-03)
