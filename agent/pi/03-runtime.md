@@ -542,4 +542,4 @@ console.log("未提交写入，保留错误结果，下次运行成功")
 
 ---
 
-[上一节 · 第 04 讲](02-models.md#lesson-04) · [总览](README.md) · [下一节 · 第 09 讲](04-session.md#lesson-09)
+[上一节 · 第 04 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/02-models.md#lesson-04) · [总览](README.md) · [下一节 · 第 09 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/04-session.md#lesson-09)

@@ -13,7 +13,7 @@
 | [03 Agent 运行时](03-runtime.md#lesson-05) | 3–4 | 05–08 | 状态、工具并发与队列时序的测试 |
 | [04 编程助手与会话](04-session.md#lesson-09) | 5–6 | 09–12 | 工具、压缩边界与 JSONL 历史恢复 |
 | [05 扩展与能力分发](05-extensions.md#lesson-13) | 7 | 13–14 | 工具约束、技能与只读评审流程 |
-| 06 终端交互与毕业项目 | 8 | 15–16 | 终端组件、故障复盘及 Mini Pi 验收 |
+| [06 终端交互与毕业项目](06-project.md#lesson-15) | 8 | 15–16 | 终端组件、故障复盘及 Mini Pi 验收 |
 
 ## 从哪里开始
 
@@ -34,4 +34,4 @@
 
 ---
 
-下一节 · [第 01 讲 · Pi 的设计哲学与总体架构](01-architecture.md#lesson-01)
+[上一节 · 回顾第 16 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/06-project.md#lesson-16) · [下一节 · 第 01 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/01-architecture.md#lesson-01)

@@ -333,7 +333,7 @@ target-review-kit/
 └── prompts/review-target.md
 ```
 
-**动手任务**　将第 13 讲的 `gate` 单独导出为 `gate.ts` 的默认工厂，另存本讲的 `capability.ts`，放好模板和技能。不要把第 13 讲的临时目录创建和模拟事件注入代码打包进去。检查目录发现结果和工具名；在独立环境用允许、拒绝、未知三种结果回放。若切换到 MCP 后端，避免同时提供两套同名但来源不同的检查结果。
+**动手任务**　将第 13 讲的 `gate` 单独导出为 `gate.ts` 的默认工厂，将本讲的 `capability.mts` 另存为 `extensions/capability.ts`，放好模板和技能。不要把第 13 讲的临时目录创建和模拟事件注入代码打包进去。检查目录发现结果和工具名；在独立环境用允许、拒绝、未知三种结果回放。若切换到 MCP 后端，避免同时提供两套同名但来源不同的检查结果。
 
 <details>
 <summary>复盘题 · 为什么“已注册”“模型知道”“模型调用成功”“有权写入”不能互相替代？</summary>
@@ -348,4 +348,4 @@ target-review-kit/
 
 ---
 
-[上一节 · 第 12 讲](04-session.md#lesson-12) · [总览](README.md) · 下一节 · 第 15 讲（待发布）
+[上一节 · 第 12 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/04-session.md#lesson-12) · [总览](README.md) · [下一节 · 第 15 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/06-project.md#lesson-15)

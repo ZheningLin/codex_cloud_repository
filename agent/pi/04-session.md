@@ -457,4 +457,4 @@ console.log(restored.getSessionFile(), restored.getEntries().length)
 
 ---
 
-[上一节 · 第 08 讲](03-runtime.md#lesson-08) · [总览](README.md) · [下一节 · 第 13 讲](05-extensions.md#lesson-13)
+[上一节 · 第 08 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/03-runtime.md#lesson-08) · [总览](README.md) · [下一节 · 第 13 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/05-extensions.md#lesson-13)
