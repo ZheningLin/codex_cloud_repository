@@ -1,6 +1,6 @@
 # 第五阶段 · 给 Pi 加上团队工作流
 
-> Pi v1.12.0 · 第 13–14 讲 · 4 小时。继续跟踪 TypeScript 升级评估。编辑者提出把 `target` 从 ES2020 改为 ES2022，审查员需要核对部署环境。产品要求任何修改均先取得批准，拒绝也要留下审计记录。
+> Pi v1.12.0 · 第 13–14 讲 · 约 6 小时。继续跟踪 TypeScript 升级评估。编辑者提出把 `target` 从 ES2020 改为 ES2022，审查员需要核对部署环境。产品要求任何修改均先取得批准，拒绝也要留下审计记录。
 
 本阶段的核心问题是**什么位置能看到信息，什么位置能影响执行**。两者很容易混淆。两讲的必修实验沿用第四阶段的 Node.js 22.19+ 和独立 npm 实验目录，无需真实模型。单独学习时先在空目录执行 `npm init -y` 和 `npm install --ignore-scripts --save-exact @earendil-works/pi-coding-agent@1.12.0`。
 
@@ -11,12 +11,14 @@
 > **课程名称**：《Pi Agent 框架深度解析：从极简内核到可扩展 Agent》  
 > **课程阶段**：第五阶段 · 给 Pi 加上团队工作流  
 > **源码版本**：[Pi v1.12.0](https://github.com/earendil-works/pi/tree/v1.12.0)  
-> **预计学习时间**：120 分钟  
+> **预计学习时间**：160 分钟<br>
 > **难度等级**：★★★★☆
 
 ---
 
 ## 0. 本讲导读
+
+第 12 讲中，我们切回了另一条会话分支。此时屏幕上可以没有更改文件的那段对话，磁盘上的修改却依然存在。团队若想知道“谁曾经请求改动，谁批准，最后究竟写了没有”，只看当前分支会漏掉什么？
 
 **被拒绝的修改为什么没有出现在日志里？**
 
@@ -28,7 +30,7 @@
 
 - [ ] 通过注册、绑定、触发、释放四个时刻解释 Extension 的生命周期。
 - [ ] 判断哪些事件可以阻止调用，哪些事件可以变换结果，哪些适合记录事实。
-- [ ] 用两个离线实验分别验证拒绝、放行、审计和用量统计。
+- [ ] 用事件回放和真实工具调度分别验证拒绝、放行、审计和用量统计。
 - [ ] 把调用 ID 从模型意图追踪到执行终态和审计记录。
 - [ ] 解释耗时缺失与等于零的区别，以及注册顺序对审计覆盖的影响。
 - [ ] 能区分手动注入的事件与工具调度器自动生成的记录。
@@ -43,6 +45,7 @@
 | 第四部分 | 准入和结果事件 | 15 min |
 | 第五部分 | 工厂、短路与回调源码 | 25 min |
 | 第六部分 | 两轮事件回放及工程复盘 | 40 min |
+| 第七部分 | 临时项目中的自动调度与独立核账 | 40 min |
 
 ---
 
@@ -93,6 +96,34 @@ return await execute(input)
 如果审批界面关闭了怎么办？若调用可能写文件，需要明确默认策略。在本实验中无界面、未确认或用户拒绝都不允许继续。读取示例配置则可以继续进入后续检查。记住，“本处理器没有阻止”只代表通过这一个关口，后面的处理器或权限检查仍然可以拒绝。
 
 这里还有一个容易忽略的区别。用户输入的 `/audit-count` 可以由本地命令直接处理，模型不需要理解它。`registerTool` 暴露的是模型可请求的能力，一次命令处理成功不会自动产生模型工具事件。监控时应把命令使用和模型工具调用分开记账。
+
+---
+
+## 2.1 把一个需求分别写成命令、工具和事件
+
+团队想查询“今天拒绝了几次修改”。先缩小到单次加载期间，假定已有一份只存调用编号与结果的内存日志。我们从三种入口尝试实现同一项查询。
+
+| 入口 | 谁触发 | 最小输入 | 遇到问题先查哪里 |
+|---|---|---|---|
+| `pi.registerCommand("audit-count", …)` | 用户输入斜杠命令 | 命令参数和上下文 | 命令名是否被宿主识别 |
+| `pi.registerTool(…)` | 模型生成工具请求 | 经过校验的工具参数 | 模型有没有看到声明、能否通过策略 |
+| `pi.on("tool_execution_end", …)` | 调度器发通知 | 一次工具流程的终态 | 订阅时机，是否遗漏此前的调用 |
+
+当用户主动输入命令时，不需要模型决定是否统计。当模型需要把统计写进报告时，才考虑提供经过授权的只读工具。第三行解决的是另一半问题，怎样在有人来查之前就有数据可查。
+
+再问一个容易忽略的问题。只有 `isError` 和 `toolCallId` 够算出拒绝次数吗？磁盘写满也会得到错误。实验中的 `audit-count` 只数终态总条数。要回答团队的原问题，必须另外在作出审批决定的地方记录原因，再按调用身份把决定与终态关联起来。
+
+## 2.2 扩展可以在哪里改变程序走向？
+
+把回调的返回值暂时删掉，只留下日志。对审计来说，依然可以记录终态。对审批来说，界面即使显示了“用户拒绝”，内核却可能继续执行。这个小改动可以帮助定位两类常见问题。
+
+```text
+已弹窗，仍然执行    → 检查 await、返回值和事件名
+没有弹窗，直接失败  → 检查参数校验、前置阻止、宿主是否有 UI
+没有弹窗，却成功了  → 检查扩展加载、工具别名和放行路径
+```
+
+例如，保护了 `edit` 和 `write`，随后引入一个新的 `set_target`，它会自己调用文件 API。这个新名字不会自动命中原来的两个条件。第 9 节会把它单独注册并保护起来。
 
 ---
 
@@ -223,7 +254,7 @@ sequenceDiagram
 
 准备两个计数器。`checks` 每次进入审批处理器时增加，`writes` 在真实写后端入口增加。无 UI 的合法 c1 应观察到 `checks=1, writes=0`。若错误参数在更早的校验处失败，可能是 `checks=0, writes=0`。两种情况都没有写入，但回答的是不同测试问题。
 
-第 9 节直接调用运行器。那里的核心断言是返回的决策和处理器状态。如果希望验证内核确实遵从阻止决定，需要把真实调度器也纳入测试，并用受控后端记录 `writes`。
+第 9 节前两个实验直接调用运行器。那里的核心断言是返回的决策和处理器状态。如果希望验证内核确实遵从阻止决定，需要把真实调度器也纳入测试，并用受控后端记录 `writes`。
 
 ---
 
@@ -313,6 +344,32 @@ time(`${extensionPath} factory`, "extensions");
 **观察问题**　若工厂已登记写入审批，随后注册命令时报错，能否认为审批仍可靠生效？
 
 **解读**　不能。应检查加载结果和实际绑定的处理器，再用合成事件验证阻止决定。`discard` 也不能撤销工厂自行执行的任意文件操作，因此工厂阶段应尽量只做必要注册。
+
+---
+
+### 继续跟进，工具与命令到底存到哪里？
+
+把 `load.api` 向上追到 [注册方法的实现](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/extensions/loader.ts#L310-L341)。以下两段分别取自工具和命令的注册函数。
+
+```ts
+extension.tools.set(tool.name, {
+    definition: tool,
+    sourceInfo: extension.sourceInfo,
+});
+runtime.refreshTools();
+```
+
+```ts
+extension.commands.set(name, {
+    name,
+    sourceInfo: extension.sourceInfo,
+    ...options,
+});
+```
+
+让 `tool.name` 取 `set_target`，让 `name` 取 `audit-count`。现在纸上有两个 Map。第一个存储完整工具定义，包括参数和执行函数。第二个存命令选项，包括 `handler`。两边都带来源，方便宿主识别是谁提供了这项能力。注册期间只是在登记函数，`execute` 和 `handler` 还没有执行。
+
+为什么命令名里没有斜杠？沿 [prompt 的命令分支](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/agent-session.ts#L2258-L2274) 读到 [命令查找](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/agent-session.ts#L2388-L2413)。用户输入的斜杠用来标识入口。命令命中后，这次输入可以在交给模型前完成处理。第 9 节将用模型总调用次数验证这句话。
 
 ---
 
@@ -483,7 +540,7 @@ function createToolResultMessage(finalized: FinalizedToolCallOutcome): ToolResul
 
 # 9. 动手实验
 
-两个实验都加载同一批真实扩展，主动送入合成事件。先在没有审批界面时观察拒绝，再加入一次允许读取和两条有用量的助手消息。它们不依赖真实模型或实际写入。
+前两个实验都加载同一批真实扩展，主动送入合成事件。先在没有审批界面时观察拒绝，再加入一次允许读取和两条有用量的助手消息。它们不依赖真实模型或实际写入。
 
 ## 实验一：无交互界面时拒绝写入
 
@@ -650,6 +707,178 @@ try {
 
 ---
 
+## 实验三：用自动调度回答“拒绝后到底写没写”
+
+前两个实验中，调用 `runner.emit` 的人就是我们。若运行器把阻止决定交回去，而工具调度器忘了检查，前面两组实验依然能通过。这一次我们只输入一个问题，用真实 SDK 自动经过内核和扩展，并在临时目录读回文件。
+
+### 第一步，搭建不访问真实模型的宿主
+
+在练习目录执行下列安装命令。下面两个实验使用独立测试目录里的普通文件，避免指向自己的工程。
+
+```bash
+npm install --ignore-scripts --save-exact @earendil-works/pi-ai@1.12.0 @earendil-works/pi-coding-agent@1.12.0 typebox@1.3.27
+```
+
+新建 `host.mts`。这里复用第 09 讲的装配顺序，把扩展工厂和工具名留给每个实验自行选择。
+
+```ts
+import { mkdtemp } from "node:fs/promises"
+import { join } from "node:path"
+import { tmpdir } from "node:os"
+import { fauxProvider } from "@earendil-works/pi-ai"
+import {
+  createAgentSession, DefaultResourceLoader, ModelRuntime,
+  SessionManager, SettingsManager, type ExtensionFactory
+} from "@earendil-works/pi-coding-agent"
+
+export async function openHost(factories: ExtensionFactory[], names: string[], packages: string[] = []) {
+  const cwd = await mkdtemp(join(tmpdir(), "review-"))
+  const agentDir = join(cwd, ".agent")
+  const fake = fauxProvider()
+  const modelRuntime = await ModelRuntime.create({
+    authPath: join(agentDir, "auth.json"), modelsPath: null, allowModelNetwork: false
+  })
+  modelRuntime.registerNativeProvider(fake.provider)
+  await modelRuntime.refresh({ allowNetwork: false })
+  const settingsManager = SettingsManager.inMemory({ packages, retry: { enabled: false } })
+  const resourceLoader = new DefaultResourceLoader({
+    cwd, agentDir, settingsManager, extensionFactories: factories
+  })
+  await resourceLoader.reload()
+  const { session } = await createAgentSession({
+    cwd, agentDir, settingsManager, resourceLoader, modelRuntime,
+    model: fake.getModel(), sessionManager: SessionManager.inMemory(cwd), tools: names
+  })
+  await session.bindExtensions({})
+  return { cwd, session, fake, resourceLoader }
+}
+```
+
+先把两个参数分别理解为“安装哪些工厂”和“本次允许使用哪些工具”。`reload` 之后工厂已经有机会登记定义。会话拿到工具名列表后再装配可用工具。最后绑定扩展。若调用工具失败，按这三个时间点检查，能够区分文件未加载、名称不匹配和运行时拒绝。
+
+### 第二步，只改变一次审批答复
+
+先写下预测。程序两次都要让模型生成编号为 `c1` 的调用。两次运行的临时目录和会话各自独立。因为 ID 被复用，跨会话统计时还须加上会话和运行身份。
+
+新建 `13-live.mts`。实验一已经展示交互入口，本次将审批人的答复替换成可重复的测试输入。只在本次创建的临时目录覆盖两行实验逻辑所用的配置。固定目标限制了能够提出的改动。不要把这段重写整个文件的代码用于有其他配置的项目。
+
+```ts
+import assert from "node:assert/strict"
+import { writeFile, readFile } from "node:fs/promises"
+import { join } from "node:path"
+import { Type } from "typebox"
+import { fauxAssistantMessage as reply, fauxToolCall } from "@earendil-works/pi-ai"
+import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent"
+import { openHost } from "./host.mts"
+
+for (const approved of [false, true]) {
+  let writes = 0, prompts = 0, count = -1, tokens = 0
+  const rows: string[] = []
+  function editor(pi: ExtensionAPI) {
+    pi.registerTool(defineTool({
+      name: "set_target", label: "更换实验目标",
+      description: "在空白实验项目中生成固定的目标配置",
+      parameters: Type.Object({ target: Type.Literal("ES2022") }),
+      async execute(_id, { target }, signal, _update, ctx) {
+        signal?.throwIfAborted()
+        writes++
+        await writeFile(join(ctx.cwd, "tsconfig.json"),
+          JSON.stringify({ compilerOptions: { target } }))
+        return { content: [{ type: "text", text: target }], details: { target } }
+      }
+    }))
+    pi.on("tool_call", async e => {
+      if (e.toolName !== "set_target") return
+      prompts++
+      const ok = await Promise.resolve(approved)
+      if (!ok) return { block: true, reason: "用户拒绝" }
+    })
+  }
+  function audit(pi: ExtensionAPI) {
+    pi.on("tool_execution_end", e => {
+      rows.push([e.toolCallId, e.toolName, e.isError].join("/"))
+    })
+    pi.registerCommand("audit-count", {
+      description: "查条数", handler: async () => { count = rows.length }
+    })
+  }
+  function meter(pi: ExtensionAPI) {
+    pi.on("message_end", e => {
+      if (e.message.role === "assistant") tokens += e.message.usage.totalTokens
+    })
+  }
+
+  const { cwd, fake, session } = await openHost([editor, audit, meter], ["set_target"])
+  try {
+    const file = join(cwd, "tsconfig.json")
+    await writeFile(file, '{"compilerOptions":{"target":"ES2020"}}')
+    fake.setResponses([
+      reply(fauxToolCall("set_target", { target: "ES2022" }, { id: "c1" }),
+        { stopReason: "toolUse" }),
+      ctx => {
+        const r = ctx.messages.at(-1)
+        assert.ok(r?.role === "toolResult" && r.toolCallId === "c1")
+        assert.equal(r.isError, !approved)
+        return reply(r.isError ? "未修改" : "已更换")
+      }
+    ])
+    await session.prompt("把实验目标换为 ES2022")
+    assert.equal(session.getLastAssistantText(), approved ? "已更换" : "未修改")
+    const last = session.messages.at(-1)
+    assert.ok(last?.role === "assistant" && last.stopReason === "stop")
+    await session.prompt("/audit-count")
+    assert.deepEqual(rows, ["c1/set_target/" + !approved])
+    assert.deepEqual([prompts, writes, count, fake.state.callCount],
+      [1, Number(approved), 1, 2])
+    const target = JSON.parse(await readFile(file, "utf8")).compilerOptions.target
+    assert.equal(target, approved ? "ES2022" : "ES2020")
+    const messages = session.messages.filter(m => m.role === "assistant")
+    assert.equal(messages.length, 2)
+    assert.ok(tokens > 0)
+    assert.equal(tokens, messages.reduce((n, m) => n + m.usage.totalTokens, 0))
+    console.log(rows[0], writes, target, count, tokens > 0)
+  } finally {
+    session.dispose()
+  }
+}
+```
+
+### 第三步，先审查失败路径
+
+运行 `node 13-live.mts`。每行依次是审计记录、写后端进入次数、文件中的目标、命令查询的条数和用量是否大于零。
+
+```text
+c1/set_target/true 0 ES2020 1 true
+c1/set_target/false 1 ES2022 1 true
+```
+
+第一行两个 `true` 的含义完全不同。左边来自 `e.isError`，表示工具请求失败。右边表示有助手用量。拒绝了写入，模型依然生成过这次调用，还读到失败结果并作了答复。
+
+按下表逐格推演。若不确定某一步，先用左列的变量在代码中定位。
+
+| 检查点 | 拒绝 | 允许 | 这一行排除了什么误判 |
+|---|---|---|---|
+| `prompts` | 1 | 1 | 参数被提前拒绝，审批根本没运行 |
+| `writes` | 0 | 1 | 审批记录已写，后端却照常执行 |
+| 读回 `target` | ES2020 | ES2022 | 后端进入后文件写入失败 |
+| 下次请求的 `r.isError` | true | false | 结果回填到模型时状态丢失 |
+| `count` | 1 | 1 | 被阻止的操作在审计中消失 |
+| `fake.state.callCount` | 2 | 2 | 查询命令额外发出模型请求 |
+
+还有一处断言不能省。试着把模型回调里的 `assert.equal(r.isError, !approved)` 改成相反的预期。回调抛出的错误会被 [Faux 的错误处理](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/providers/faux.ts#L581-L589) 转成错误消息。此时消息仍有两条，第一轮也已经产生了用量。只有在回调外检查最终答复和 `stopReason`，才能可靠地让这个反例失败。复原后再继续。
+
+### 第四步，独立核对用量
+
+扩展在每次 `message_end` 将助手消息的用量累加。核验代码等到命令执行完，才从历史筛出两条助手消息重新求和。两条路径读取相同的用量字段，采样时机不同。两者相等能说明这次运行没有漏算或重复累加，不能证明服务商实际收取了多少钱。
+
+### 第五步，先让一条回归测试变红
+
+只把审计订阅从 `tool_execution_end` 换成 `tool_result`，在回调内继续读取同名的调用 ID、工具名和错误标志。预言哪次测试先失败。拒绝组不会进入后处理，因而找不到期待的那一条记录。恢复订阅后，再把 `if (!ok) return …` 的阻止逻辑注释掉。第一组便会进入后端，原本期望的错误状态和读回内容都不再成立。
+
+真正部署还需独立保存审批者、决策时间和目标版本。用内存数组观察一次运行可以验证顺序，进程重启后的审计留存还要另行实现。
+
+---
+
 # 10. 工程设计思考
 
 ## 10.1 拦截操作等于隔离权限吗？
@@ -756,17 +985,52 @@ c1 和 c3 没有进入工具函数，c2 进入并成功。若 c1 缺少原因记
 
 # 14. 本讲总结
 
-扩展的能力来自运行时为它保留的调用位置。执行前钩子能提出阻止决定，结果钩子能加工已经产生的数据，结束事件适合观测已完成的调用流程。定位实际错误时，把模型意图、审批判断和执行结果关联起来，再核实外部副作用。
+第 12 讲能沿父指针还原对话。本讲又多了一个视角，顺着调用 ID 还原修改请求经过的判断和执行。
 
-**验收**　交付一张钩子顺序图、一次无 UI 拒绝记录和一次成功记录的对照。能区分注入事件测试与真实端到端证据，解释为什么不应使用 `tool_result` 统计所有尝试。
+**第一，加载工厂和处理请求发生在不同时间。**
+
+工厂先登记工具、命令和事件处理器。绑定后，宿主在具体的执行位置调用它们。
+
+**第二，命令和工具有不同的入口。**
+
+用户用 `/audit-count` 查记录，模型请求 `set_target` 更换目标。前者不增加模型调用次数。
+
+**第三，审批要在进入写后端前完成。**
+
+拒绝组的一次判断对应零次写入，文件仍声明 ES2020。
+
+**第四，记录一次尝试要覆盖被阻止的分支。**
+
+阻止会跳过工具执行后的处理。按调用 ID 将审批原因与执行终态对齐，才能解释失败。
+
+**第五，计量需要明确统计范围。**
+
+助手完成消息提供用量，停止事件可以发布累计值。即使拒绝修改，模型也已经消耗了 Token。
 
 ---
 
 # 15. 下一讲预告
 
-## 让不同项目复用同一套评审流程
+## 第 14 讲：Skills、MCP 与 Agent 能力扩展
 
-我们可以在写入前拦截操作了，但用户依然需要知道该不该批准。下一讲把统一的提示模板、按需读取的审查步骤、部署平台查询和独立审查组织成一个可以分发的教学包。
+用户已经能拒绝修改，也可以批准。但部署平台真的支持 ES2022 吗？下一讲给审批者补上可查证的依据。
+
+```text
+提出候选目标 → 读取评审步骤 → 查询部署基线 → 独立审查 → 提交证据
+```
+
+| 学习内容 | 需要解决的问题 |
+|---|---|
+| 模板与技能 | 怎样复用提问方式和评审步骤？ |
+| MCP 与本地工具 | 平台记录如何进入模型上下文？ |
+| 子 Agent 与 Plan Mode | 如何限制审查任务可以做的事？ |
+| Pi Package | 怎样让其他项目发现同一套资源？ |
+
+我们将组装包含技能、外部查询和只读审查 Agent 的本地扩展包，分别验证有证据和证据不足的请求。
+
+---
+
+[上一讲 · 第 12 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/04-session.md#lesson-12) · [课程总览](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/README.md) · [下一讲 · 第 14 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/05-extensions.md#lesson-14)
 
 ---
 
@@ -777,12 +1041,14 @@ c1 和 c3 没有进入工具函数，c2 进入并成功。若 c1 缺少原因记
 > **课程名称**：《Pi Agent 框架深度解析：从极简内核到可扩展 Agent》  
 > **课程阶段**：第五阶段 · 给 Pi 加上团队工作流  
 > **源码版本**：[Pi v1.12.0](https://github.com/earendil-works/pi/tree/v1.12.0)  
-> **预计学习时间**：120 分钟  
+> **预计学习时间**：200 分钟<br>
 > **难度等级**：★★★★☆
 
 ---
 
 ## 0. 本讲导读
+
+第 13 讲的审批处理器已经能挡住一次未获许可的修改。现在请坐到审批人的位置。弹窗告诉你“准备把 ES2020 改为 ES2022”。要作出决定，还缺哪几份材料？
 
 **当“评审通过”缺少证据**
 
@@ -808,7 +1074,8 @@ c1 和 c3 没有进入工具函数，c2 进入并成功。若 c1 缺少原因记
 | 第三部分 | 本地契约与 MCP | 15 min |
 | 第四部分 | 委派及事件时序 | 15 min |
 | 第五部分 | 追踪五个真实实现与测试 | 25 min |
-| 第六部分 | 两组离线实验和打包验收 | 40 min |
+| 第六部分 | 技能发现与错误决策实验 | 40 min |
+| 第七部分 | 编写服务、子 Agent 并验收资源包 | 80 min |
 
 ---
 
@@ -1043,6 +1310,33 @@ sequenceDiagram
 假设 ⑥ 返回时工作区变成了 v8。就算生产环境证据也为已验证，旧报告仍只适用于 v7。父任务应该要求新证据。若工作区未变而用户已经取消，则应尊重取消状态，不应把晚到的报告重新送去审批。
 
 这是两种不同的无效性。过期针对数据版本，取消针对任务生命周期。可用任务 ID 区分请求，用版本标识区分工作区，再用环境字段检查证据适用范围。单一的“请求已成功”标记无法表达三者。
+
+---
+
+## 6.4 同一个 Agent 先规划，还是另开一个审查任务？
+
+打开 [官方 Plan Mode 扩展示例](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/examples/extensions/plan-mode/index.ts#L94-L117)。跟进 `toolsBeforePlanMode`，先记下模式切换前的工具清单。开启时，示例计算当前模式的工具集合并调用 `setActiveTools`。退出时优先恢复进入前的集合。
+
+再看 [执行前的工具检查](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/examples/extensions/plan-mode/index.ts#L167-L178)。示例保留 Bash 入口时，还对命令进行检查。
+
+```ts
+if (!planModeEnabled || event.toolName !== "bash") return;
+const command = event.input.command as string;
+if (!isSafeCommand(command)) {
+    // 原示例在此返回 block 和原因
+}
+```
+
+为什么已经改了工具清单，还需要检查参数？因为“可用 Bash”和“可执行任意命令”有很大差距。反过来，按名字禁掉 `edit` 和 `write` 能否涵盖第 13 讲的 `set_target`？一个自定义工具也可能写文件。要先逐项核实实际能力，再谈只读。字符串过滤本身也不能提供进程级隔离。
+
+| 问题 | 在当前会话中切换 Plan Mode | 新建本讲的审查 Agent |
+|---|---|---|
+| 使用哪段历史 | 原会话的有效上下文 | 一段新任务描述 |
+| 如何处理工具 | 按模式调整已有集合并拦截部分调用 | 创建时只提供平台查询 |
+| 如何交回决定 | 继续当前任务，用户决定是否进入执行 | 子任务返回证据，父任务决定下一步 |
+| 最容易漏什么 | 退出时恢复错了原先的工具集合 | 证据过期，或把建议当成执行授权 |
+
+这两种做法都能用扩展实现。安装 Pi 并不会自动替团队制定上述审批规则。下一节用生命周期来判断，哪一个执行者此刻仍在工作。
 
 ---
 
@@ -1299,7 +1593,7 @@ it("keeps a child running across a tool-calling message until process close", as
 
 # 9. 动手实验
 
-本阶段实验目录需已有 Pi SDK。若要运行第 4 节的工具工厂示例，另按该节安装 `typebox@1.3.27`。下面两个实验分别调用真实的技能发现函数和一个独立的教学决策程序，无需连接 MCP 或发起子进程。
+本阶段实验目录需已有 Pi SDK。若要运行第 4 节的工具工厂示例，另按该节安装 `typebox@1.3.27`。前两个实验分别调用真实的技能发现函数和一个独立的教学决策程序，无需连接 MCP 或发起子进程。
 
 ## 实验一：验证技能目录的实际内容
 
@@ -1424,57 +1718,297 @@ console.log("5 cases OK")
 
 ---
 
-# 10. 工程设计思考
+## 实验三：把评审流程装进一个可以加载的包
 
-## 10.1 从一堆资源到可分发的包
+实验一证明技能能被发现，实验二证明收到不同证据后该怎样决策。现在还有一个缺口。拿掉那个直接返回 `verified` 的函数，能否从另一个进程真的取回证据，让另一个 Agent 参与处理？
 
-把资源收拢为一个本地教学包。可用约定目录，也可在包的 `package.json` 内通过 `pi` 字段显式列出资源。对照[官方打包格式](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/packages.md#create-a-package)。团队密钥和实际服务配置留在各自环境中。
+我们将验证以下路线。父会话和子 Agent 都使用脚本模型，各有独立的消息列表。外部服务是真实启动的本地 Node 子进程，它只提供教学基线。没有云平台账号也能完成。
 
 ```text
-target-review-kit/
-├── package.json
-├── extensions/
-│   ├── gate.ts
-│   └── capability.ts
-├── skills/target-review/SKILL.md
-└── prompts/review-target.md
+用户 /review-target ES2022
+  → SDK 展开模板
+  → 父会话调用 review_target
+      → 子 Agent 第一次请求，提出 lookup
+          → MCP 客户端通过 stdio 调用 check_target
+          ← 返回 production / v7 / unknown
+      → 子 Agent 第二次请求，读工具结果并交回报告
+  → 父会话第二次请求，检查报告适用范围
+  ← unknown
 ```
 
-建议在独立的 `target-review-kit` 目录使用以下完整 `package.json`。资源路径相对于这个包的根目录。`private` 避免教学包被意外发布。这里声明 Pi 提供的宿主依赖，实际课堂环境仍使用固定版本。宿主提供的模块与独立 Node.js 实验安装的模块需要分开理解，详见[依赖约定](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/packages.md#declare-dependencies)。
+### 第一步，整理包目录与依赖
+
+使用第 13 讲的 `host.mts`。在它所在的实验目录安装固定版本依赖。新建下图中的目录，把第 3 节的模板和技能原样放到对应位置。宿主脚本留在包外，这样别人安装资源时不会执行我们的验收脚本。
+
+```bash
+npm install --ignore-scripts --save-exact @earendil-works/pi-agent-core@1.12.0 @earendil-works/pi-schema@1.12.0 @earendil-works/pi-mcp@1.12.0
+```
+
+```text
+host.mts
+14-kit.mts
+kit/
+├── package.json
+├── platform.mjs
+├── extensions/review.ts
+├── prompts/review-target.md
+└── skills/target-review/SKILL.md
+```
+
+将以下内容保存为 `kit/package.json`。
 
 ```json
 {
-  "name": "target-review-kit",
-  "version": "0.1.0",
-  "private": true,
-  "type": "module",
-  "keywords": ["pi-package"],
+  "name": "target-review-kit", "version": "0.1.0",
+  "private": true, "type": "module", "keywords": ["pi-package"],
+  "dependencies": {
+    "@earendil-works/pi-mcp": "1.12.0",
+    "@earendil-works/pi-schema": "1.12.0"
+  },
   "peerDependencies": {
+    "@earendil-works/pi-agent-core": "*",
     "@earendil-works/pi-coding-agent": "*",
-    "typebox": "*"
+    "@earendil-works/pi-ai": "*", "typebox": "*"
   },
   "pi": {
-    "extensions": ["./extensions/gate.ts", "./extensions/capability.ts"],
-    "skills": ["./skills"],
-    "prompts": ["./prompts"]
+    "extensions": ["./extensions/review.ts"],
+    "skills": ["./skills"], "prompts": ["./prompts"]
   }
 }
 ```
 
-`gate.ts` 还需保留 `import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"`。将 `function gate` 改为 `export default function gate`。如果复制代码后忘记默认导出，扩展可能无法作为工厂加载。启动后应检查资源加载诊断。模板命令、技能目录和检查工具都应分别核实。
+`pi` 里的路径相对包根目录解析。哪些依赖由宿主提供，参见 [加载器检查的名单](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/resource-loader.ts#L61-L74)。名单中的包在这里放进 `peerDependencies`，宿主仍固定使用 1.12.0。我们从外层安装其他库，嵌套目录也可以解析它们。本实验无须发布 npm 包。
 
-打包时可以先在教学目录执行 `npm pack --dry-run --ignore-scripts` 检查文件列表，不要执行发布。清单应包含上述扩展、模板和技能，不应包含真实会话、令牌或个人配置。该命令只能验证包中有哪些文件，不能证明宿主已经成功加载它们。
+### 第二步，写一个能回答查询的 MCP Server
 
-**动手任务**　将第 13 讲的 `gate` 单独导出为 `gate.ts` 的默认工厂，将本讲的 `capability.mts` 另存为 `extensions/capability.ts`，放好模板和技能。不要把第 13 讲的临时目录创建和模拟事件注入代码打包进去。检查目录发现结果和工具名。在独立环境用允许、拒绝、未知三种结果回放。若切换到 MCP 后端，避免同时提供两套同名但来源不同的检查结果。
+新建 `kit/platform.mjs`。这个极小的服务器只接受课堂客户端发送的合法 JSON 行。它处理初始化、列出工具和调用工具三种请求。每次输出占一行，诊断信息只能写到标准错误。
+
+```js
+import { createInterface } from "node:readline"
+const tool = {
+  name: "check_target", description: "查询生产基线 v7",
+  inputSchema: { type: "object", required: ["target"],
+    properties: { target: { type: "string" } } }
+}
+for await (const line of createInterface({ input: process.stdin })) {
+  const { id, method, params } = JSON.parse(line)
+  if (id === undefined) continue
+  let result
+  if (method === "initialize") {
+    result = { protocolVersion: "2025-11-25", capabilities: { tools: {} },
+      serverInfo: { name: "platform", version: "1" } }
+  } else if (method === "tools/list") {
+    result = { tools: [tool] }
+  } else if (method === "tools/call" && params.name === tool.name &&
+             typeof params.arguments?.target === "string") {
+    const target = params.arguments.target
+    const record = { target, environment: "production", base: 7,
+      status: target === "ES2020" ? "verified" : "unknown" }
+    result = { content: [{ type: "text", text: JSON.stringify(record) }] }
+  } else {
+    console.log(JSON.stringify({ jsonrpc: "2.0", id,
+      error: { code: -32601, message: "unsupported" } }))
+    continue
+  }
+  console.log(JSON.stringify({ jsonrpc: "2.0", id, result }))
+}
+```
+
+拆开一次会话。连接时客户端提出协议版本并询问能力。服务器说明自己有工具。初始化完成通知不携带请求 ID，因此不回响应。随后 `tools/list` 才列出名字和 Schema。最后 `tools/call` 带入候选目标，返回包含 JSON 文本的内容块。
+
+| 改动 | 首个应排查的位置 |
+|---|---|
+| 在标准输出打印一行“服务已启动” | stdio 解析器收到非协议文本 |
+| 只改清单中的名字 | 客户端找不到 `check_target` |
+| 返回测试环境的有效记录 | 查询已结束，业务校验仍应拒绝 |
+| 把 ES2022 的状态改为 verified | 两个正常请求都可能进入人工确认，第二个预期失败 |
+
+这是固定版本的最小教学协议。面对外部任意输入时，还需处理无效 JSON、请求格式、能力协商和资源限制。实验只从本地受控脚本启动这个进程。
+
+### 第三步，把查询限制在一个子 Agent 内
+
+新建 `kit/extensions/review.ts`。建议第一遍先读文件末尾的 `extension`，第二遍再从 `review` 进入 `lookup`。在纸上画三列，分别记下父会话、子 Agent、MCP 服务能看见的工具名。
+
+```ts
+import { fileURLToPath } from "node:url"
+import { Type } from "typebox"
+import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent"
+import { Agent } from "@earendil-works/pi-agent-core"
+import { obj, str } from "@earendil-works/pi-schema"
+import { McpClient, StdioTransport } from "@earendil-works/pi-mcp"
+import { createModels, fauxProvider, fauxToolCall,
+  fauxAssistantMessage as answer } from "@earendil-works/pi-ai"
+
+async function lookup(target: string, signal?: AbortSignal) {
+  const client = new McpClient({ name: "review", version: "1", requestTimeoutMs: 5000 })
+  const server = fileURLToPath(new URL("../platform.mjs", import.meta.url))
+  try {
+    signal?.throwIfAborted()
+    await client.connect(new StdioTransport({
+      command: process.execPath, args: [server], inheritEnv: false
+    }))
+    const tools = await client.listTools({ signal })
+    if (!tools.some(t => t.name === "check_target")) throw Error("缺少工具")
+    const r = await client.callTool("check_target", { target }, { signal })
+    const first = r.content[0]
+    if (r.isError || first?.type !== "text") throw Error("查询失败")
+    const item = JSON.parse(first.text)
+    if (item.target !== target || item.environment !== "production" ||
+        item.base !== 7 || !["verified", "unknown"].includes(item.status))
+      throw Error("证据不适用")
+    return JSON.stringify(item)
+  } finally {
+    await client.close()
+  }
+}
+
+async function review(target: string, signal?: AbortSignal) {
+  const fake = fauxProvider()
+  const models = createModels()
+  models.setProvider(fake.provider)
+  fake.setResponses([
+    answer(fauxToolCall("lookup", { target }, { id: "child-1" }),
+      { stopReason: "toolUse" }),
+    ctx => {
+      const last = ctx.messages.at(-1)
+      if (last?.role !== "toolResult" || last.toolCallId !== "child-1" ||
+          last.isError || last.content[0]?.type !== "text") throw Error("证据缺失")
+      return answer(last.content[0].text)
+    }
+  ])
+  const child = new Agent({
+    initialState: { model: fake.getModel(), tools: [{
+      name: "lookup", label: "查询", description: "查生产基线",
+      parameters: obj({ target: str() }),
+      async execute(_id, args, inner) {
+        if (args.target !== target) throw Error("目标改变")
+        const text = await lookup(target, inner)
+        return { content: [{ type: "text", text }], details: {} }
+      }
+    }] },
+    streamFn: (m, c, o) => models.streamSimple(m, c, o)
+  })
+  const stop = () => child.abort()
+  signal?.throwIfAborted()
+  signal?.addEventListener("abort", stop, { once: true })
+  try {
+    await child.prompt("核对生产环境 " + target)
+    signal?.throwIfAborted()
+    const last = child.state.messages.at(-1)
+    if (last?.role !== "assistant" || last.stopReason !== "stop" ||
+        last.content[0]?.type !== "text") throw Error("审查未完成")
+    return last.content[0].text
+  } finally {
+    signal?.removeEventListener("abort", stop)
+  }
+}
+
+export default function extension(pi: ExtensionAPI) {
+  pi.registerTool(defineTool({
+    name: "review_target", label: "只读审查", description: "委派生产基线核查",
+    parameters: Type.Object({ target: Type.String() }),
+    async execute(_id, { target }, signal) {
+      const text = await review(target, signal)
+      return { content: [{ type: "text", text }], details: { target } }
+    }
+  }))
+}
+```
+
+**先读注册函数。** 父会话只看见 `review_target`。扩展负责启动一个新 Agent 并将它的报告作为工具结果交还。这里没有把父会话的历史、全部工具和登录配置复制过去。
+
+**再读子任务。** 子 Agent 只获得 `lookup`，手里没有编辑和执行 Shell 的工具。第一份脚本响应提出 `child-1`。第二份必须等到对应的成功结果到达，才逐字转交已经校验过的数据。在 `await child.prompt` 外再次检查终态，避免把一条错误助手消息当成有效报告。替换为真实模型后，业务决定仍要核对原始证据，不能信任模型改写出的结论。
+
+**最后读连接。** [McpClient.connect](https://github.com/earendil-works/pi/blob/v1.12.0/packages/mcp/src/client.ts#L339-L361) 负责启动传输和协商，之后列举、调用、验证记录、关闭。我们没有给父模型直接暴露整个服务。这里的 `check_target` 是服务内部名字。第 5 节的带命名空间工具名属于 Pi 内建扩展的注册路径，手工使用客户端时仍传服务原名。
+
+**跟一次取消。** 父工具的信号触发 `child.abort()`。当内层工具已经运行，子 Agent 的信号传给列表和查询请求。连接握手仍按连接超时处理，不能承诺收到取消的同一毫秒子进程就退出。资源回收看 `finally` 中的 `close()`，父任务也要排除已取消的结果。
+
+### 第四步，从包外检查宿主到底加载了什么
+
+在 `host.mts` 旁新建 `14-kit.mts`，运行 `node 14-kit.mts`。注意传给宿主的工厂数组为空，工具必须从包中发现。最后一次请求单独调用技能，验证目录中的名称能实际展开成正文。
+
+```ts
+import assert from "node:assert/strict"
+import { resolve } from "node:path"
+import { fauxAssistantMessage as reply, fauxToolCall } from "@earendil-works/pi-ai"
+import { openHost } from "./host.mts"
+
+const { session, fake, resourceLoader } =
+  await openHost([], ["review_target"], [resolve("kit")])
+try {
+  assert.deepEqual(resourceLoader.getExtensions().errors, [])
+  assert.ok(resourceLoader.getSkills().skills.some(s => s.name === "target-review"))
+  assert.ok(resourceLoader.getPrompts().prompts.some(p => p.name === "review-target"))
+  assert.deepEqual(session.getActiveToolNames(), ["review_target"])
+  for (const target of ["ES2020", "ES2022"]) {
+    fake.setResponses([
+      ctx => {
+        const question = ctx.messages.at(-1)
+        assert.ok(question?.role === "user")
+        assert.ok(JSON.stringify(question.content).includes("改为 " + target))
+        return reply(fauxToolCall("review_target", { target }, { id: target }),
+          { stopReason: "toolUse" })
+      },
+      ctx => {
+        const r = ctx.messages.at(-1)
+        assert.ok(r?.role === "toolResult" && r.toolCallId === target)
+        assert.ok(!r.isError && r.content[0]?.type === "text", JSON.stringify(r))
+        const v = JSON.parse(r.content[0].text)
+        assert.deepEqual([v.target, v.base, v.environment], [target, 7, "production"])
+        return reply(v.status === "verified" ? "ask-human" : "unknown")
+      }
+    ])
+    await session.prompt("/review-target " + target)
+    const decision = session.getLastAssistantText()
+    assert.equal(decision, target === "ES2020" ? "ask-human" : "unknown")
+    console.log(target, decision)
+  }
+  assert.equal(fake.state.callCount, 4)
+  fake.setResponses([ctx => {
+    const last = ctx.messages.at(-1)
+    assert.ok(last?.role === "user" &&
+      JSON.stringify(last.content).includes("若存在 extends"))
+    return reply("收到手册")
+  }])
+  await session.prompt("/skill:target-review 评估 ES2022")
+  assert.equal(session.getLastAssistantText(), "收到手册")
+  assert.equal(fake.state.callCount, 5)
+  console.log("skill body OK")
+} finally {
+  session.dispose()
+}
+```
+
+预期输出如下。
+
+```text
+ES2020 ask-human
+ES2022 unknown
+skill body OK
+```
+
+解释最后的 5。前两个问题各用两次父模型请求，显式技能再用一次。子 Agent 另外使用自己的模型目录和计数器，所以它的四次请求不出现在这个数字里。模板和技能在这里分开验证，脚本没有自动决定读技能，也没有完成技能中全部项目检查。这次要核验的是部署平台这一项证据。
+
+### 第五步，实测一条错误证据
+
+在 `platform.mjs` 中只将 `environment: "production"` 改为 `environment: "staging"`，重新运行。服务进程仍能启动，`tools/list` 和 `tools/call` 仍能成功。查询函数会在检查适用环境时抛错，子任务拿到失败结果，父任务无法给出 `ask-human`，外层断言应失败。恢复字段后重跑。再问自己，若删掉两个环境检查，哪份错误证据将被错用？
+
+---
+
+# 10. 工程设计思考
+
+## 10.1 包里有文件就意味着可以交付吗？
+
+在 `kit` 目录运行 `npm pack --dry-run --ignore-scripts`，只检查打包清单。应有 5 个文件，即包清单、扩展、平台脚本、技能和模板。回到外层运行 `node 14-kit.mts`。这两次检查分别回答“文件有没有带上”和“宿主能不能使用它们”。
+
+再考虑把第 13 讲的审批扩展一起分发。应当只导出需要的工厂，保留无 UI 时的明确策略，禁止把实验里的预设同意、临时目录创建和事件注入带进生产包。若接入新写工具，还要为新名字补上独立的拒绝与允许测试。参阅 [官方包格式](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/packages.md#create-a-package)。
 
 <details>
-<summary>复盘题 · 为什么“已注册”“模型知道”“模型调用成功”“有权写入”不能互相替代？</summary>
+<summary>复盘题 · 已注册、模型知道、调用成功和获准写入分别需要什么证据？</summary>
 
-注册只说明运行时有这项能力。描述如何暴露决定模型能否发现。实际调用还依赖连接、有效参数和权限。返回的证据可能过期或缺失。即使事实已经核实，是否允许修改仍由独立授权策略决定。
+注册看资源加载与工具表。模型是否看见声明要看实际请求。调用成功要核对返回状态和内容。获准写入还要检查独立的策略与审批。前面三项都通过时，用户仍然可以拒绝。
 
 </details>
-
-**验收次序**　先检查文件列表，再检查宿主能否发现三类资源。第三步在无真实副作用的环境里核对允许和拒绝。第四步尝试缺失描述或服务不可用等故障。最后说明已有测试离实际生产部署还差哪些条件。技能文件被打包成功不证明扩展已经执行，扩展可以执行也不保证平台数据仍然有效。
 
 ## 10.2 为什么技能文件不直接存放平台密钥？
 
@@ -1563,20 +2097,51 @@ v7 的生产环境评审收到测试环境 verified、生产环境 unknown。另
 
 ---
 
-# 14. 本讲总结与阶段验收
+# 14. 本讲总结
 
-模板复用输入，技能复用方法，工具获得外部事实，扩展处理决策和生命周期。独立审查员能够组织额外证据，却不意味着授权转移。父任务仍负责核实版本、环境与审批。只有把发现、执行、证据和权限分开检查，用户才能知道一份报告所支持的结论有多大范围。
+上一讲把批准决定放在操作之前。这一讲又向前走了一步，查清审批人拿到的证据来自哪里。
 
-**阶段交付**　提交一份包括技能、模板、审批和检查工具的包结构图，一份已知、未知、过期和取消的决策表，以及审计片段。说明哪些结论由真实 SDK 验证，哪些只在教学数据或纸面演练中成立。
+**第一，模板复用问题，技能复用检查方法。**
+
+模板将 ES2022 展开进请求，显式技能调用才让我们在输入中查到正文标记。
+
+**第二，外部工具必须先能连接和发现。**
+
+完成握手后列出工具，再带参数调用。收到数据还要核实目标、版本和环境。
+
+**第三，委派时要明确子任务的权限。**
+
+审查 Agent 只有查询工具。它交回证据，是否修改仍由父任务按审批规则处理。
+
+**第四，未知与已验证会导向不同的下一步。**
+
+ES2022 的生产记录不足，暂时保留未知。ES2020 有证据，仍只进入人工确认。
+
+**第五，打包和加载要分别验收。**
+
+先核对文件，再让一个新会话从包里发现能力，并实测模板、技能和工具。
 
 ---
 
 # 15. 下一讲预告
 
-## 用终端呈现不确定性
+## 第 15 讲：pi-tui 终端交互框架
 
-第 15 讲先用文件读取演示如何显示进度和取消。随着文本增量到达，我们会逐帧检查组件怎样更新。学完再回到评审流程，思考如何让用户区分“正在等待平台”“平台未知”和“等待批准”。
+平台查询返回前，怎样让用户看清当前正在等待谁？如果用户按下取消键，什么时候才能把画面改成“已取消”？
+
+```text
+模型增量 → 组件状态 → 终端差量更新 → 键盘输入 → 任务收尾
+```
+
+| 学习内容 | 需要解决的问题 |
+|---|---|
+| Terminal 与 Component | 一段文本如何变成终端中的几行？ |
+| ANSI 与差量渲染 | 哪些行需要重画，旧内容怎样清除？ |
+| Markdown 与工具进度 | 文字还在增长时怎样显示等待状态？ |
+| 输入和快捷键 | 按键如何到达正在执行的任务？ |
+
+我们将从熟悉的文件读取开始，搭一个能显示流式 Markdown、工具进度并支持取消的终端界面。
 
 ---
 
-[上一节 · 第 12 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/04-session.md#lesson-12) · [总览](README.md) · [下一节 · 第 15 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/06-project.md#lesson-15)
+[上一讲 · 第 13 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/05-extensions.md#lesson-13) · [课程总览](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/README.md) · [下一讲 · 第 15 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/06-project.md#lesson-15)
