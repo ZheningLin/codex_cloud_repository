@@ -32,45 +32,198 @@ npm install --ignore-scripts --save-exact @earendil-works/pi-ai@1.12.0 @earendil
 
 ## 0. 本讲导读
 
-项目检查助手昨天运行正常。今天你加了一个便宜的模型，两个选项都叫 `reader`。测试环境仍能回答“TypeScript 版本是 5.8.3”，但调用费用全记到了旧服务上。到底是切换按钮没生效、模型选错了，还是两家服务恰好得出相同答案？
+上一讲结束时，我们已经写出了一个会自己读取 `package.json` 的小程序。还记得把工具表交给循环的那一行吗？
 
-这一讲从一次看似正确的回答开始。我们要在三个位置留下证据，分别证明**选中了谁、送出了什么、由谁实际接收**。
+```typescript
+const task = await run("查版本", inspectVersion, makeTools("^6.0.0"))
+```
+
+现在，同事给你两家模型服务，分别叫 `lab-a` 和 `lab-b`。巧的是，它们都提供一个叫 `reader` 的模型。
+
+同事提了一个要求。
+
+> 项目文件、读取工具和运行循环都不要改。今天用 B 检查依赖，明天切到 A。换完以后，还是只读一次文件。
+
+你先改了模型选择框，试了两次。
+
+```text
+选择 lab-b/reader    →    ^6.0.0
+选择 lab-a/reader    →    ^6.0.0
+```
+
+两次答案都正确。**你能证明第二次运行的两次模型请求都到了 A 吗？**
+
+这个问题把上一讲的实验往前推了一步。上一讲改变文件内容，观察答案是否改变。本讲先保持文件内容不变，只改变服务选择，观察请求到底由谁接收。
+
+请带着下面几个问题读代码。
+
+- 上一讲只有一个 `Model` 函数，为什么 Pi 又需要 `Provider` 和 `Models`？
+- 两个模型同名，程序应该保存哪个值来恢复用户的选择？
+- 一个服务把参数放在 JSON 字符串里，另一个直接给出对象，`run` 要跟着改吗？
+- 第二次请求怎样告诉模型，这份文件就是它刚才要求读取的那份？
+- 服务已经返回完整的工具参数，为什么本地读取次数还可能为零？
 
 ### 0.1 学习目标
 
-- [ ] 不依靠模型显示名，定位一个特定服务的聊天模型。
-- [ ] 手工把包含系统指令和工具的输入转成 Provider 收到的消息。
-- [ ] 指认两个不同协议中配对的工具调用和结果。
-- [ ] 装配一层自己的网关，验证请求的实际去向。
-- [ ] 区分目录未命中、服务移除、协议错误和模型调用失败。
+完成本讲后，你应该能够：
+
+- [ ] 解释第 02 讲的模型函数和 pi-ai 的模型描述对象各自负责什么。
+- [ ] 用 `provider` 和 `id` 找到目标模型，解释 `api` 在哪里参与分发。
+- [ ] 将同一组调用及结果映射到两种协议，并追踪调用 ID。
+- [ ] 把第 02 讲的上下文转换成 Pi 的消息与工具声明，保留原始助手消息。
+- [ ] 用同一个调用接口切换两个模拟模型，以接收端记录验证选择。
+- [ ] 通过 `createProvider` 装配自己的服务，区分目录查找失败、请求失败和截断。
+- [ ] 证明模型切换时，原来的 `run`、`dispatch` 和 `read` 都能保持不变。
 
 ### 0.2 本讲学习路线
 
-| 120 分钟 | 课堂任务 | 产物 |
-| --- | --- | --- |
-| 15 分钟 | 重现同名问题 | 候选目录 |
-| 25 分钟 | 设计调用边界，转换一份工具记录 | 数据对照表 |
-| 25 分钟 | 沿请求路径读源码 | 5 个定位点 |
-| 40 分钟 | 路由实验与网关实验 | 2 个能独立运行的脚本 |
-| 15 分钟 | 反例与验收 | 一份接入检查表 |
+| 环节 | 内容 | 时间 |
+|---|---|---:|
+| 第一部分 | 回到最小 Agent，找出模型接入的位置 | 10 min |
+| 第二部分 | 分清模型、服务、协议，对照两种工具消息 | 20 min |
+| 第三部分 | 设计适配函数，把两轮请求接起来 | 20 min |
+| 第四部分 | 手推生命周期和调用计数 | 10 min |
+| 第五部分 | 沿五个阅读点核对 Pi 源码 | 20 min |
+| 第六部分 | 两个实验、故障推演和复盘 | 40 min |
 
----
+### 0.3 从上一讲带走三个文件
 
-# 1. 同一个问题为什么能得到一个“正确的错误答案”
+如果已经按本阶段开头的说明创建了 `model-lab`，直接在这个目录继续。单独阅读本讲时，可以按下面的方式准备。建议用 Node.js 24，最低 22.19。首次安装需要网络，之后主实验可以离线运行。
 
-先把依赖声明放进用户问题，去掉文件权限和工具执行带来的变量。
-
-```text
-请阅读 {"dependencies":{"typescript":"5.8.3"}}，只报告声明的版本。
+```bash
+mkdir model-lab
+cd model-lab
+npm init -y
+npm install --ignore-scripts --save-exact @earendil-works/pi-ai@1.12.0 @earendil-works/pi-schema@1.12.0 @earendil-works/pi-agent-core@1.12.0
 ```
 
-假如两家服务都回答 `5.8.3`，只验证这个字符串的测试永远发现不了路由错误。更糟的是，如果文档只能交给指定服务，输出完全正确也可能意味着请求发错了地方。
+从[第 02 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/01-architecture.md#lesson-02)的 `mini-pi` 复制下列三个文件。如果两个目录并排放置，可在 `model-lab` 中执行 `cp ../mini-pi/{types,tools,agent-loop}.mts .`（Bash）。后三个文件随本讲逐步写出。
 
-你会怎样改测试？先给每家服务各发一份带区别的响应脚本，再在服务端记一次命中。即使调用方把按钮文字渲染对了，实际收到请求的服务仍要单独验证。后面两个实验都遵循这个思路。
+```text
+model-lab/
+├── types.mts          原样保留消息和 Model 函数类型
+├── tools.mts          原样保留 read、makeTools、dispatch
+├── agent-loop.mts     原样保留 run
+├── 03-adapter.mts     第 5 节，向循环提供可调用的模型函数
+├── 03-routing.mts     第 9 节实验一，两个同名模型
+└── 03-provider.mts    第 9 节实验二，装配自己的 Provider
+```
+
+**阅读建议**　先按第 1–2 节弄清楚要替换哪个函数。第 3 节第一次阅读时抓住工具 ID、参数和结果的对应关系即可，协议细节可在实验完成后回看。第 5 节和第 9 节给出需要保存的完整文件，其余片段用于推演和读源码。
+
+本讲直接使用 pi-ai 和 pi-schema。pi-agent-core 供同目录后续实验使用。我们会复用自己写的循环，便于看清这一讲究竟替换了哪一层。
 
 ---
 
-# 2. 先把四个名字分开
+# 1. 从上一讲的一行代码开始
+
+## 1.1 如果我只换模型，哪些代码会跟着变？
+
+打开 `agent-loop.mts`。先把注意力放在下面这一小段。
+
+```typescript
+const context: Context = { history: [...history], names: [...tools.keys()] }
+const action = await model(context.history, context.names)
+history.push(action)
+if ("text" in action) return { answer: action.text, turn, history }
+const result = await dispatch(action, tools)
+history.push(result)
+```
+
+试着在这里找下面四样东西。
+
+1. 模型在哪台服务器上？
+2. 请求应该发给哪个服务？
+3. 工具参数用字符串还是对象传输？
+4. 返回消息里的停止原因叫什么？
+
+一项都找不到。循环只依赖一个约定。
+
+```typescript
+type Model = (
+  history: Context["history"],
+  names: Context["names"]
+) => Promise<Call | Reply>
+```
+
+上一讲的 `inspectVersion` 实现了这个约定。现在我们需要另一个实现，里面可以使用 pi-ai，但交给 `run` 的结果仍然只有两种。
+
+| 第几次决定 | 返回给 `run` 的值 | 循环接下来做什么 |
+|---|---|---|
+| 第一次 | `{ role: "assistant", id: "r1", name: "read", path: "package.json" }` | 调用本地工具，保存结果 |
+| 第二次 | `{ role: "assistant", text: "^6.0.0" }` | 返回答案，停止 |
+
+先画出我们想要的调用方式。此处只用于说明设计，第 5 节才会实现 `bindModel`。
+
+```typescript
+const task = await run("查版本", bindModel("lab-b"), makeTools("^6.0.0"))
+```
+
+从 B 切到 A，调用方只改 `"lab-b"` 这个值。模型 ID 在本例中固定为 `reader`。换服务发生在两次独立运行之间，同一次任务的两轮请求交给同一家。
+
+## 1.2 为什么不把分支写进循环？
+
+设想你先按下面的方式接入两家服务。这是一段故意省略实现的伪代码。
+
+```typescript
+if (provider === "lab-a") {
+  const raw = await sendA(history)
+  // 这里要判断工具调用、解析字符串参数、拼接回答
+} else {
+  const raw = await sendB(history)
+  // 这里又要识别另一种消息结构
+}
+```
+
+第一天，你只需要处理文本。第二天，两个分支都要支持工具。第三天，用户希望保留上次读取的结果，两个分支还得各自学会重建工具历史。等终端和编辑器都要使用这段逻辑时，同一个问题会出现好几次。
+
+我们可以把变化隔离在一个函数里。`bindModel` 接收服务名，返回一个符合上一讲约定的函数。返回的函数会记住刚才选的是哪一家服务。
+
+```mermaid
+flowchart LR
+    L[第 02 讲的 run] -->|history 和 names| F[bindModel 返回的函数]
+    F -->|模型描述与上下文| P[pi-ai]
+    P --> A[服务 A]
+    P --> B[服务 B]
+    A --> P
+    B --> P
+    P -->|统一助手消息| F
+    F -->|Call 或 Reply| L
+    L --> D[原来的 dispatch]
+    D --> R[原来的 read]
+    R -->|Result| L
+```
+
+图里有两个看起来都像回路的地方。右侧一来一回是**一次模型请求**，左侧 `run` 收到 `Call` 后执行工具，才有机会开始**下一轮决策**。按这里的参数设计，发请求的代码拿不到本地 `read` 的函数引用。这种职责划分无法提供进程级安全隔离。
+
+## 1.3 如何证明我们换对了模型？
+
+把上一讲的两份清单拿回来，做三次独立运行。用 `A/B` 表示两家服务从实验开始到现在分别收到多少次模型请求。
+
+| 运行 | 服务 | 声明值 | 哪个条件改变了 | 应检查的事实 |
+|---|---|---|---|---|
+| 第一次 | B | `^6.0.0` | 建立基线 | B 收到两次请求，实际读取一次 |
+| 第二次 | A | `^6.0.0` | 只换服务 | 内容不变，新增请求全到 A |
+| 第三次 | B | `5.8.3` | 与第一次相比只换文件 | B 根据新结果给出新值 |
+
+先别看答案，写出三次运行后的累计计数。许多路由错误只有在第二行才会暴露。如果所有请求都发给 B，用户看到的三个字符串依然可能全部正确。
+
+---
+
+# 2. Model、Provider、Models 和 API 分别是什么？
+
+## 2.1 为什么同样是 Model，这次却不能直接调用？
+
+先把两个同名概念分开。第 02 讲给 `Model` 取的是一个函数类型的名字，可以直接 `await model(history, names)`。pi-ai 的 `Model` 是描述某个模型的**数据对象**。找到它以后，还要把它交给集合上的请求方法。
+
+```typescript
+// 示意。假设集合已注册目标服务，input 是 Pi 的 Context。
+const selected = models.getModel("lab-b", "reader")
+if (!selected) throw Error("目录里没有这个模型")
+const answer = await models.completeSimple(selected, input)
+```
+
+第一个调用同步查目录，最后一个调用才开始请求。第 5 节用 `MiniModel` 为上一讲的函数类型起别名，免得把描述对象当作函数。
 
 在 `pi-ai` 中，应用持有一个 `Models` 集合。你向它注册服务，再找到模型对象，最后带着对象和上下文调用模型。这四个名字对应不同的职责。
 
@@ -85,7 +238,7 @@ npm install --ignore-scripts --save-exact @earendil-works/pi-ai@1.12.0 @earendil
 
 用一个具体的反例来检查理解。`lab-b` 的两种模型可以使用两套协议，`lab-a` 和 `lab-b` 又可能共同采用同一种协议。因此规则“看服务名就能推断 API”并不可靠。
 
-## 一份带歧义的目录
+## 2.2 一份带歧义的目录
 
 用三张便签代表本地模型目录。下面只写与选择有关的字段，模型和网关名称都是教学假设。
 
@@ -99,65 +252,460 @@ npm install --ignore-scripts --save-exact @earendil-works/pi-ai@1.12.0 @earendil
 
 假设你负责做一个“模型切换”按钮。你需要同时显示服务名与模型名，保存时也应保留这两个字段。只保存 `reader`，应用重启后按目录顺序寻找第一个匹配项，就有可能将项目文件交给错误的服务。目录功能还要处理模型下线和权限变化。上一次成功解析的名字不能代替本次检查。
 
-## 从需求做反向选择
+## 2.3 从需求做反向选择
 
 假设产品要求“使用 lab-b，读取截图中的声明值”。先按业务授权缩小到 lab-b，再按输入能力排除纯文本模型，最后才比较剩余候选。若没有能处理图片的选项，向用户说明缺失能力。直接丢掉图片后再让模型猜版本，会把一次明确的输入错误变成一次难排查的质量问题。
 
 ---
 
-# 3. 为什么模型层要保存统一的中间表示
+# 3. 同一次文件读取，为什么会有两种写法？
 
-上一讲的小程序把业务逻辑与模型回答分开了。现在再做一次拆分。设想程序里有三种应用入口和两种服务协议。如果每个入口都自己转换工具调用，那么一种参数格式发生变化时，需要逐个检查三个入口。统一中间表示以后，各入口提交相同的工具块，协议适配器集中处理特殊格式。
+现在把第 02 讲的项目 B 拿回来。这里的项目 B 指声明值为 `^6.0.0` 的文件样本，与模拟服务 `lab-b` 是两个独立的选择。用户只问了一句话。
 
-上一阶段，模型发出了一个请求。
+> TypeScript 声明版本？
 
-```json
-{"type":"toolCall","id":"call_001","name":"read","arguments":{"path":"package.json"}}
-```
+模型请求读取 `package.json`，工具返回文件内容，模型回答 `^6.0.0`。
 
-现在要把这一轮历史带给下一次模型请求。以下只保留对比所需的字段，省略模型名、消息外壳、ID 归一化及其他元数据。实际请求由适配器组装。
+同事在调试第二次模型请求。使用 OpenAI Responses 时，他在请求里找到了一个叫 `function_call_output` 的条目。切换到 Anthropic Messages 后，这个条目消失了，取而代之的是第二条 `user` 消息。
 
-**Responses API 中的两项输入**
+用户只问了一次，为什么会出现两条 `user`？那个工具结果去了哪里？
 
-```json
-[
-  {"type":"function_call","call_id":"call_001","name":"read","arguments":"{\"path\":\"package.json\"}"},
-  {"type":"function_call_output","call_id":"call_001","output":"5.8.3"}
-]
-```
+要回答这两个问题，我们需要弄清楚**同一份数据在谁的手里，经历了哪些转换**。
 
-**Anthropic Messages 中的两条消息**
+## 3.1 先从第 02 讲的四条消息出发
+
+上一讲的 `run` 结束时，`history` 里有四条消息。沿用当时的字段名，把数组完整展开。
 
 ```json
 [
-  {"role":"assistant","content":[{"type":"tool_use","id":"call_001","name":"read","input":{"path":"package.json"}}]},
-  {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_001","content":"5.8.3"}]}
+  {"role":"user","text":"TypeScript 声明版本？"},
+  {"role":"assistant","id":"r1","name":"read","path":"package.json"},
+  {
+    "role":"toolResult",
+    "toolCallId":"r1",
+    "text":"{\"dependencies\":{\"typescript\":\"^6.0.0\"}}",
+    "isError":false
+  },
+  {"role":"assistant","text":"^6.0.0"}
 ]
 ```
 
-请逐行圈出相同的调用 ID，再标出三个变化。
+先用纸盖住最后一条回答。
 
-1. 一个协议用 `function_call`，另一个用 `tool_use`。
-2. 前者的参数可以是序列化的 JSON 字符串，后者的 `input` 是对象。把字符串再序列化一次，会让对象变成字符串的字符串。
-3. 后者把工具返回块放在用户角色的消息中。如果按角色粗略统计“人类发送了几条消息”，你可能把工具输出也算进去。
+剩下的三条消息，正是第二次请求需要的历史。第一条说明用户想知道什么，第二条说明助手请求了什么，第三条给出执行结果。
 
-在 [Responses 历史编码](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/api/openai-responses-shared.ts#L420-L478) 和 [Anthropic 工具结果编码](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/api/anthropic-messages.ts#L1525-L1574) 中找对应字段。两个协议的共同约束是调用与结果必须可配对。统一表示隔离了字段差异，保留了这层关系。
+如果要替换模型服务，下面三件事都应该保留下来。
 
-## 用一个错误编码说明职责边界
+1. 请求的工具叫 `read`，传入的路径是 `package.json`。
+2. 本地读取成功，返回的是这份清单的原文。
+3. 这份结果属于调用 `r1`。
 
-如果工具名和 ID 都对，但调用结果被服务拒绝，可以先检查“参数”的类型。
+至于某个服务用什么字段表示路径、调用编号写在哪里、结果要放进哪种消息，可以由负责该协议的代码处理。我们把这部分代码称为**协议适配器**。
+
+```mermaid
+flowchart LR
+    A["Agent Loop"] -->|"问题、工具声明、历史"| P["pi-ai 的统一类型"]
+    P -->|"编码请求"| O["OpenAI Responses 适配器"]
+    P -->|"编码请求"| C["Anthropic Messages 适配器"]
+    O -->|"解读响应"| P
+    C -->|"解读响应"| P
+    P -->|"助手消息及内容块"| A
+```
+
+图中画了两条可选路径。下面做两次独立推演，每次从头到尾使用同一种协议，观察同一个任务如何完成。
+
+## 3.2 从一条 Call 到一个 ToolCall 内容块
+
+回忆上一讲的模型接口。
+
+```typescript
+type Model = (
+    history: Context["history"],
+    names: Context["names"]
+) => Promise<Call | Reply>
+```
+
+这个教学接口规定，模型一次只能给出一个调用，或者一条回答。
+
+假如模型想先说“我来检查清单”，紧接着请求读取文件，应该返回 `Call` 还是 `Reply`？
+
+单选就有些不够用了。Pi 允许一条助手消息的 `content` 包含多个不同类型的块。下面是助手消息的**字段示意**，省略了模型身份、用量和时间戳等必填信息。
+
+```json
+{
+  "role": "assistant",
+  "content": [
+    {"type":"text","text":"我来检查清单。"},
+    {
+      "type":"toolCall",
+      "id":"r1",
+      "name":"read",
+      "arguments":{"path":"package.json"}
+    }
+  ],
+  "stopReason": "toolUse"
+}
+```
+
+沿着第二个块看三个变化。
+
+- `id` 和 `name` 从助手消息顶层移到了调用块上。如果有两个调用，每个块都能保存自己的编号。
+- `path` 移到了 `arguments` 对象里。换成搜索工具时，这个位置可以放 `query` 等参数，助手消息的结构仍然适用。
+- 普通文字与工具请求可以同时出现。只取 `content[0].text` 会读到“我来检查清单”，漏掉后面的读取请求。
+
+这时，上一讲的 `"text" in action` 应该如何改写？
+
+下面是适用于 Pi 类型的 TypeScript 片段。它接收一条已经构造好的助手消息，提取其中的调用块。
+
+```typescript
+import type { AssistantMessage } from "@earendil-works/pi-ai"
+
+function getCalls(message: AssistantMessage) {
+    return message.content.filter(block => block.type === "toolCall")
+}
+```
+
+对刚才的例子，函数会取到一个调用块。它只负责查找。响应是否完整、参数是否有效、工具是否允许执行，还需要运行时判断。
+
+对照 [AssistantMessage 的 content 定义](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/types.ts#L617-L641) 与 [ToolCall 的字段](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/types.ts#L470-L483)。前者说明一条消息能装什么，后者说明每次调用要保留什么。
+
+## 3.3 第一次请求：怎样把问题和读取能力交给模型？
+
+下面只保留一次纯文本读取，去掉刚才那句“我来检查清单”。
+
+第 02 讲把 `["read"]` 交给 `inspectVersion` 就够了，因为我们自己写的函数已经知道该传入一个路径。通用模型还需要知道这个工具能做什么，以及怎样提供参数。
+
+下面是一份完整的工具声明。它符合本例使用的 [pi-ai Tool 接口](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/types.ts#L808-L813)。
+
+```json
+{
+  "name": "read",
+  "description": "读取指定文件",
+  "parameters": {
+    "type": "object",
+    "properties": {"path": {"type": "string"}},
+    "required": ["path"]
+  }
+}
+```
+
+试着在里面找出真正访问文件的函数。你会发现，模型只需要看到操作说明和参数约束。`read` 的实现仍然留在本地。
+
+**第一次请求发出时，这两个协议怎样表示用户问题？**
+
+下文的请求片段取自 Pi v1.12.0 对本地样本的编码结果。用模拟响应走通了两个适配器，没有连接真实服务。片段只展示相关的 JSON 字段，省略模型名、生成参数和其他选项，不能单独当作完整 HTTP 请求发送。
+
+OpenAI Responses 将用户输入放入 `input` 数组。观察文本块的类型。
+
+```json
+{
+  "input": [
+    {
+      "role": "user",
+      "content": [{"type":"input_text","text":"TypeScript 声明版本？"}]
+    }
+  ]
+}
+```
+
+Anthropic Messages 使用 `messages` 数组。本例传给 Pi 的用户正文是字符串，因此这条路径可以直接保留字符串。
+
+```json
+{
+  "messages": [
+    {"role":"user","content":"TypeScript 声明版本？"}
+  ]
+}
+```
+
+两份请求还会各自带上 `tools`。把工具声明的关键字段并排放好。
+
+| 检查内容 | OpenAI Responses | Anthropic Messages |
+| --- | --- | --- |
+| 这项工具叫什么 | `tools[0].name = "read"` | `tools[0].name = "read"` |
+| 工具有何用途 | `tools[0].description` | `tools[0].description` |
+| 参数约束放在哪里 | `tools[0].parameters` | `tools[0].input_schema` |
+| 哪个字段指定必填参数 | `parameters.required` | `input_schema.required` |
+
+在 [Responses 的函数工具转换](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/api/openai-responses-shared.ts#L502-L516) 中还能看到 `type: "function"`。再看 [Messages 的工具转换](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/api/anthropic-messages.ts#L1853-L1877)，找到 `input_schema`。
+
+请注意时间顺序。此时两边都知道有一个 `read`，但调用编号还没有出现。我们只登记了一项能力，尚未发生读取。
+
+## 3.4 第一次响应：模型怎样提出同一个工具请求？
+
+接下来，两个模拟服务都决定调用 `read`。下面展示的是**完整调用所包含的关键字段**。为了方便对照，把流式传输的片段合并后再看。第 04 讲再讨论这些片段如何到达。
+
+**OpenAI Responses 的函数调用项**
+
+```json
+{
+  "type": "function_call",
+  "id": "fc_r1",
+  "call_id": "r1",
+  "name": "read",
+  "arguments": "{\"path\":\"package.json\"}",
+  "status": "completed"
+}
+```
+
+这里有两个很像的字段。
+
+| 字段 | 本例的值 | 用途 |
+| --- | --- | --- |
+| `id` | `fc_r1` | 标识这一个输出项 |
+| `call_id` | `r1` | 将函数调用与稍后返回的执行结果配对 |
+
+另一个细节藏在 `arguments`。外层 JSON 解析完成后，它仍然是一个字符串。适配器需要取得字符串表示的参数对象，才能让运行时读取 `arguments.path`。
+
+**Anthropic Messages 的工具调用块**
+
+```json
+{
+  "type": "tool_use",
+  "id": "r1",
+  "name": "read",
+  "input": {"path":"package.json"}
+}
+```
+
+这里的 `id` 直接承担调用关联的作用，完成块的 `input` 已经是对象。若看原始事件，期间仍有可能收到分段的 JSON 字符串。
+
+本例特意使用简短的模拟编号 `r1`、`fc_r1`，便于沿用上一讲的记录。真实集成应保留服务给出的标识。
+
+**转换成 Pi 的 ToolCall 后，两个 ID 还一样吗？**
+
+打开 [Responses 的调用块构造逻辑](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/api/openai-responses-shared.ts#L600-L609)，其中有这样一行源码。
+
+```typescript
+id: `${item.call_id}|${item.id}`,
+```
+
+Pi 将两个标识一起保存在调用块里。本例得到 `r1|fc_r1`。当历史需要重新发给同一个模型时，适配器就有机会恢复这两个值。
+
+再对照 [Messages 的调用块构造逻辑](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/api/anthropic-messages.ts#L912-L925)，对应的行是：
+
+```typescript
+id: event.content_block.id,
+```
+
+把两份结果各自的 `content[0]` 打开。下面是相同模拟任务经过两个适配器后得到的实际调用块，第一行为 Responses，第二行为 Messages。
 
 ```text
-业务内存里的目标值                         { path: "package.json" }
-序列化一次后，解码将得到                   对象
-把上述字符串再序列化一次，解码将得到       字符串
+{ type: "toolCall", id: "r1|fc_r1", name: "read", arguments: { path: "package.json" } }
+{ type: "toolCall", id: "r1",       name: "read", arguments: { path: "package.json" } }
 ```
 
-两种值在日志里常常很相似。先看目标协议要求的类型，再检查一次解码后的实际类型。若让 Agent Loop 同时决定何时读取文件和参数字符串应该转义几次，接入新协议就更容易破坏已有工具路径。
+两行都能通过 `call.arguments.path` 取得同一个文件名。它们的编号格式仍有差异。
+
+**对运行时来说，最安全的做法是把整个 `call.id` 当作这次调用的编号，原样交给结果消息。** 只有了解协议的适配器才需要判断其中的各个部分如何使用。
+
+## 3.5 本地执行：工具结果应该带哪个 ID？
+
+回到上一讲的 `dispatch`。当时我们已经写过这个赋值。
+
+```typescript
+toolCallId: call.id
+```
+
+到了 Pi，还是同一个道理。执行完 `read("package.json")`，运行时生成一条独立的 [ToolResultMessage](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/types.ts#L672-L687)。以下是 Responses 路径下的消息样本，`timestamp` 用示例值表示。
+
+```json
+{
+  "role": "toolResult",
+  "toolCallId": "r1|fc_r1",
+  "toolName": "read",
+  "content": [
+    {
+      "type": "text",
+      "text": "{\"dependencies\":{\"typescript\":\"^6.0.0\"}}"
+    }
+  ],
+  "isError": false,
+  "timestamp": 2
+}
+```
+
+如果换成刚才的 Messages 路径，`toolCallId` 就是 `"r1"`。
+
+比较第 3.1 节的原型，原来 `result.text` 里的文件原文，现在放在一个文本块中。本例可以通过 `result.content[0].text` 取得它。
+
+注意，读取函数返回的是整份样本。`^6.0.0` 只是其中一个字段。现在如果直接把整个 `text` 显示给用户，用户拿到的会是一段 JSON。我们还需要把它交给模型，让模型依据原始问题作答。
+
+## 3.6 第二次请求：调用和结果如何重新配对？
+
+这一节是两种协议最值得对照的地方。先保持原始问题不变，把刚刚完成的调用和工具结果都带上。来看两个适配器实际生成的历史字段。
+
+**OpenAI Responses**
+
+```json
+{
+  "input": [
+    {
+      "role": "user",
+      "content": [{"type":"input_text","text":"TypeScript 声明版本？"}]
+    },
+    {
+      "type": "function_call",
+      "id": "fc_r1",
+      "call_id": "r1",
+      "name": "read",
+      "status": "completed",
+      "arguments": "{\"path\":\"package.json\"}"
+    },
+    {
+      "type": "function_call_output",
+      "call_id": "r1",
+      "output": "{\"dependencies\":{\"typescript\":\"^6.0.0\"}}"
+    }
+  ]
+}
+```
+
+先看第二项。在 [Responses 的历史编码逻辑](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/api/openai-responses-shared.ts#L395-L440) 里，下面这行恰好与第一次接收调用时的拼接相对应。
+
+```typescript
+const [callId, itemIdRaw] = toolCall.id.split("|");
+```
+
+将 `"r1|fc_r1"` 代进去，`callId` 为 `"r1"`，`itemIdRaw` 为 `"fc_r1"`。本例回到同一个模型，输出项的标识也符合函数调用项的要求，因此两个字段都保留了。
+
+接着看第三项。编码结果时，[适配器只取调用编号](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/api/openai-responses-shared.ts#L452-L468)。
+
+```typescript
+const [callId] = msg.toolCallId.split("|");
+const output = convertToolResultOutput(model, msg.content);
+```
+
+于是 `function_call.call_id` 和 `function_call_output.call_id` 都等于 `"r1"`，两项配对成功。`"fc_r1"` 标识的是第二项本身，不能拿来替代第三项里的 `call_id`。
+
+**Anthropic Messages**
+
+```json
+{
+  "messages": [
+    {"role":"user","content":"TypeScript 声明版本？"},
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "r1",
+          "name": "read",
+          "input": {"path":"package.json"}
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "r1",
+          "content": "{\"dependencies\":{\"typescript\":\"^6.0.0\"}}",
+          "is_error": false
+        }
+      ]
+    }
+  ]
+}
+```
+
+先看第二条消息中的 [tool_use 块](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/api/anthropic-messages.ts#L1680-L1695)。与上一份请求对应的位置相比，参数对象直接出现在 `input` 中。
+
+再看第三条消息。打开 [convertToolResult](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/api/anthropic-messages.ts#L1538-L1545)，找到四个字段。
+
+```typescript
+return {
+    type: "tool_result",
+    tool_use_id: msg.toolCallId,
+    content: convertContentBlocks(content),
+    is_error: msg.isError,
+};
+```
+
+`tool_use.id` 和 `tool_result.tool_use_id` 都是 `"r1"`。在这个纯文本样本里，[convertContentBlocks](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/api/anthropic-messages.ts#L176-L180) 把文本块整理成一个字符串。
+
+最后，适配器将这些结果块[放进 user 角色的消息](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/api/anthropic-messages.ts#L1704-L1727)，紧接在包含调用的助手消息之后。
+
+现在可以回答开头的问题了。第一次出现 `user`，里面是人提出的问题。第二次出现 `user`，里面是运行时交回的 `tool_result`。如果对这一份请求直接统计 `role === "user"`，会把用户的提问次数从一次算成两次。
+
+## 3.7 第二次响应：两个协议怎样回到同一条回答？
+
+假设第二次响应只包含版本声明值。下面把上游响应中与文字和结束原因有关的字段摘出来。这里展示的是汇总后的结构示意，实际适配器从事件中逐步取得这些信息。
+
+| 观察位置 | OpenAI Responses | Anthropic Messages |
+| --- | --- | --- |
+| 包含回答的内容 | `message` 输出项中的 `output_text` 块 | 助手消息中的 `text` 块 |
+| 正文 | `"^6.0.0"` | `"^6.0.0"` |
+| 上游结束标志 | `status = "completed"` | `stop_reason = "end_turn"` |
+| Pi 得到的停止原因 | `stop` | `stop` |
+
+两种路径最终都能从 Pi 助手消息中取出下面这些字段。实际消息还保留各自的模型身份、用量等信息。
+
+```json
+{
+  "role":"assistant",
+  "content":[{"type":"text","text":"^6.0.0"}],
+  "stopReason":"stop"
+}
+```
+
+这里有一个容易忽略的问题。第一次 Responses 返回调用时，整个响应的 `status` 也是 `"completed"`。为什么第一次需要继续，第二次却可以回答用户？
+
+先读 [Responses 的状态映射](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/api/openai-responses-shared.ts#L934-L944)，再看[检查内容块的分支](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/api/openai-responses-shared.ts#L701-L711)。
+
+```typescript
+if (output.content.some((b) => b.type === "toolCall") && output.stopReason === "stop") {
+    output.stopReason = "toolUse";
+}
+```
+
+第一次响应正常完成，且包含工具调用块，适配器把 `stop` 调整成 `toolUse`。第二次只有文本，保留 `stop`。Anthropic 则在[停止原因映射](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/api/anthropic-messages.ts#L1881-L1891)中将 `tool_use` 映射为 `toolUse`，将 `end_turn` 映射为 `stop`。
+
+到这里，两次独立推演得到了相同的过程。
+
+```text
+第一次请求    用户问题和工具声明
+第一次响应    toolUse，含 read 调用块
+本地执行      读取清单，生成与调用配对的 toolResult
+第二次请求    用户问题、助手调用、工具结果，仍带工具声明
+第二次响应    stop，含文本 ^6.0.0
+```
+
+## 3.8 三个容易写错的地方
+
+先不看答案，尝试指出每个错误最早在哪一层可以被发现。
+
+**问题一**
+
+`read` 需要一个参数对象。某个适配器先把 `{path:"package.json"}` 序列化为字符串，随后又将这个字符串序列化一次，填入 Responses 的 `arguments`。接收方对该字段做一次 JSON 解析后，能直接访问 `path` 吗？
+
+**问题二**
+
+应用收到 `r1|fc_r1`，为了和上一讲的日志保持一致，决定在保存结果时只写 `toolCallId: "r1"`。这样做会有什么问题？
+
+**问题三**
+
+同一条助手消息里请求了两次 `read`，分别读取 `package.json` 与 `tsconfig.json`。两条工具结果连续出现。转换成 Anthropic Messages 请求时，一定会新增两条 `user` 消息吗？怎样判断两份结果有没有串？
+
+<details>
+<summary>点击查看推演过程</summary>
+
+第一题，解析一次只能解除最外面那次序列化，得到的仍然是字符串。可以在协议转换处检查 `typeof JSON.parse(argumentsText)` 及解析后的实际字段。这个例子的正确结果应是带 `path` 的对象。进一步到运行时，还需要验证参数是否满足工具约束。
+
+第二题，在 Pi 的历史中，调用记录的 ID 仍是 `r1|fc_r1`，而结果只剩 `r1`。两者已经无法按原值匹配。保存结果时采用 `toolCallId: call.id`，把拆分工作交给目标协议适配器。
+
+第三题，查看前面的结果编码循环。连续两条 `toolResult` 可以放进同一条 `user` 消息，成为两个 `tool_result` 块。先按 `tool_use_id` 回查对应调用，再核对调用的 `input.path` 与结果正文。两个调用都叫 `read`，仅核对名称无法发现内容错配。
+
+</details>
+
+回到模型切换这个需求。Agent Loop 需要认识的是助手消息、调用块和配对结果。不同协议的参数表示、调用编号和消息排列由适配器处理。下一节把这些转换放回完整的模型调用路径，看看程序如何找到对应的适配器。
 
 ---
 
 # 4. 模型层的总体架构
+
+## 4.1 pi-ai 接手哪一段工作？
 
 ```mermaid
 flowchart LR
@@ -171,7 +719,7 @@ flowchart LR
 
 用一条竖线把图分成两侧。左侧关心“怎样表达一次请求”，右侧关心“怎样把请求发给某个服务”。Provider 同时能访问目录信息和请求实现，还负责声明认证方式。工具函数的文件读写能力留在 Agent 运行时。
 
-## 三种常见的接入需求
+## 4.2 三种常见的接入需求
 
 | 变化 | 首先检查的地方 | 应当保留的调用方行为 |
 | --- | --- | --- |
@@ -181,9 +729,46 @@ flowchart LR
 
 一次改动可能跨过多列。例如“兼容”网关只支持普通文本，却拒绝带工具调用 ID 的历史。应把工具往返加入测试，避免以文本连通代替整个接入验证。
 
+## 4.3 在两种接口之间，谁做翻译？
+
+第 3 节的例子里，pi-ai 已经能为不同供应商转换请求。为什么我们还要写一个 `03-adapter.mts`？
+
+把数据传递的边界拆成两层就容易理解了。
+
+```text
+第 02 讲的 Message、Context、Call、Reply
+                ↕ 由本讲的 bindModel 转换
+Pi 的 Context、Message、AssistantMessage
+                ↕ 由特定 API 实现转换
+上游协议规定的请求和响应
+```
+
+下面是一次读取在这两层之间的变化。假设使用的是本地模拟服务，调用编号为 `r1`。
+
+| 时刻 | 表示 | 谁可以做下一步 |
+|---|---|---|
+| 用户刚提交问题 | `{ role: "user", text: "查版本" }` | 适配函数将 text 放进 Pi 的 content |
+| 收到助手消息 | `content[0].type` 为 `toolCall`，停止原因为 `toolUse` | 适配函数核对参数，保留原始消息 |
+| 决定交给循环 | `{ role: "assistant", id: "r1", name: "read", path: "package.json" }` | `run` 将它交给 `dispatch` |
+| 读取完成 | `{ role: "toolResult", toolCallId: "r1", text: "...", isError: false }` | 下一次进入适配函数，转换成带内容块的工具结果 |
+| 第二次请求结束 | `stopReason` 为 `stop`，唯一的块为 `text` | 返回 `Reply`，原循环结束 |
+
+### 自测：新增一种服务，改哪一层？
+
+假设新服务兼容现有协议，但需要一组新凭据。你会改 `run`、`bindModel`，还是增加 Provider 配置？
+
+<details>
+<summary>展开推演</summary>
+
+先注册新的 Provider，配置目录、认证和端点。若它提供同名 reader，且支持相同的内容块组合，现有适配函数可以继续使用。若模型 ID 不同，要把固定的 reader 改成可传入的选项。若新模型可能一次返回两项工具调用，就连上一讲的 `Call | Reply` 也表达不了这份信息。要先决定怎样扩充消息与调度接口，不能简单丢掉第二个调用。
+
+</details>
+
 ---
 
-# 5. 分清模型目录、请求配置和对话内容
+# 5. 动手实现：让上一讲的循环能调用 pi-ai
+
+## 5.1 先决定哪些信息交给模型
 
 让我们把下面六条信息放到对应位置。
 
@@ -200,135 +785,667 @@ flowchart LR
 
 大模型的上下文窗口和单次输出上限也需要分开考虑。假设窗口允许 32 000 个 token，本次输入预估已占 30 500，模型声明单次最多输出 4 000。若当前服务要求输入与输出共同计入窗口，留给输出的空间最多约 1 500，还需考虑格式开销。单次输出上限并不能保证本次能够输出那么多。
 
+## 5.2 先写出适配函数的骨架
+
+如果把所有转换细节暂时藏起来，整个函数只做四件事。先读这段伪代码，无需保存。
+
+```typescript
+function bindModel(provider): MiniModel {
+  let previous
+  return async (history, names) => {
+    const selected = 查找目标模型(provider, "reader")
+    const input = 准备请求(history, names, previous)
+    const answer = await models.completeSimple(selected, input)
+    return 验证响应并交还决定(answer)
+  }
+}
+```
+
+**为什么存在两层函数？** 外层在任务开始时选定服务，内层在每轮被 `run` 调用。外层变量 `previous` 可以跨越这两轮，在下一次请求中复用第一轮收到的完整消息。这里会保存至多一条调用消息，每次运行都要重新调用 `bindModel`。
+
+假设用一个全局变量保存 `previous`，任务 A 刚读完，任务 B 随即覆盖它。两个任务都叫 `r1`，仅比较 ID 很可能什么也发现不了。把记录放进各自的闭包，可以避免这次误配。
+
+## 5.3 明确这个小程序能接受哪些响应
+
+上一讲的脚本模型直接给出一个类型正确的决定。现在我们需要亲自检查返回值。先把判断条件写成一张表。
+
+| 消息中的块 | 停止原因 | 本讲的处理 |
+|---|---|---|
+| 单个文本块 | `stop` | 返回 `Reply` |
+| 单个工具块 | `toolUse` | 核对工具名、路径、调用 ID 和轮次后返回 `Call` |
+| 看似完整的工具块 | `length` | 拒绝派发，不能把截断响应当作完整指令 |
+| 文本与工具块并存 | `toolUse` | 当前原型无法无损表示，明确报错 |
+| 任意内容 | `error` 或 `aborted` | 不再产生新动作，向上层报告失败 |
+
+这里只为第二讲的查询任务写一个范围明确的实现。它接受一条用户输入和至多一次 `read("package.json")`，不负责多轮追问、并发或任意工具。这些限制来自本讲原型。Pi 的消息类型允许多个内容块，下一讲会用到这种能力。
+
+## 5.4 写出完整的 `03-adapter.mts`
+
+新建文件，把下面这段代码完整保存。先找到 `models.getModel` 与 `models.completeSimple`，然后读它们之间的消息转换，最后再看响应出口。
+
+```ts
+import { createModels, type AssistantMessage, type Context } from "@earendil-works/pi-ai"
+import { obj, str } from "@earendil-works/pi-schema"
+import type { Model as MiniModel } from "./types.mts"
+
+export const models = createModels()
+const readSpec = {
+  name: "read",
+  description: "读取项目清单",
+  parameters: obj({ path: str() })
+}
+
+export function bindModel(provider: string): MiniModel {
+  let previous: AssistantMessage | undefined
+  return async (history, names) => {
+    const model = models.getModel(provider, "reader")
+    if (!model) throw Error("未找到模型 " + provider + "/reader")
+    const user = history[0]
+    if (user?.role !== "user") throw Error("缺少用户输入")
+    const input: Context = {
+      systemPrompt: "只报告声明值。",
+      tools: names.includes("read") ? [readSpec] : [],
+      messages: [{ role: "user", content: user.text, timestamp: 1 }]
+    }
+
+    if (history.length === 3) {
+      const [, call, result] = history
+      const saved = previous?.content[0]
+      if (!previous || saved?.type !== "toolCall" ||
+          call.role !== "assistant" || !("id" in call) ||
+          call.id !== saved.id || call.name !== saved.name ||
+          call.path !== saved.arguments.path ||
+          result.role !== "toolResult" || result.toolCallId !== call.id) {
+        throw Error("调用与结果不匹配")
+      }
+      input.messages.push(previous, {
+        role: "toolResult", toolCallId: call.id, toolName: call.name,
+        content: [{ type: "text", text: result.text }],
+        isError: result.isError, timestamp: Date.now()
+      })
+    } else if (history.length !== 1) {
+      throw Error("练习只支持一次读取")
+    }
+
+    const answer = await models.completeSimple(model, input)
+    const part = answer.content[0]
+    if (answer.content.length === 1) {
+      if (answer.stopReason === "stop" && part?.type === "text") {
+        return { role: "assistant", text: part.text }
+      }
+      if (answer.stopReason === "toolUse" && part?.type === "toolCall" &&
+          history.length === 1 && part.id && part.name === "read" &&
+          names.includes("read") && part.arguments.path === "package.json") {
+        previous = answer
+        return { role: "assistant", id: part.id, name: part.name, path: part.arguments.path }
+      }
+    }
+    throw Error(answer.errorMessage ?? "不支持的响应：" + answer.stopReason)
+  }
+}
+```
+
+## 5.5 哪几行值得停下来？
+
+### 位置一：`names.includes("read")`
+
+上一讲把工具表的键交给脚本就够了。现在要把名字扩展成说明和参数约束。`obj({ path: str() })` 告诉服务需要一个含字符串路径的对象。它没有授予任何文件访问权限。
+
+把 `read` 从注册表移除，输入里的 `tools` 会变成空数组。即使模拟响应仍然请求读取，出口的 `names.includes("read")` 也会阻止这次调用。真实应用还应在工具执行处实施自己的权限规则。
+
+### 位置二：`input.messages.push(previous, …)`
+
+第一次只有用户问题。第二次历史长度为 3，依次是问题、调用和结果。为什么不直接把 `history` 传给 Pi？
+
+```text
+Mini 调用记录     id / name / path
+Pi 助手消息       content / stopReason / provider / model / api / usage / timestamp …
+```
+
+丢掉的字段无法从扁平调用记录中可靠推回。保存原始响应，再校验这一轮历史里记录的调用和结果，可以把完整的助手消息放回正确位置。示例固定用户消息的时间戳为 1，便于对照；实际会话应保留原始创建时间。
+
+### 位置三：`answer.content.length === 1`
+
+这行让不支持的消息形状可见。试想模型先返回一段“我先看看文件”，随后才提出工具调用。如果程序只看第一个文本块，用户可能只得到一句计划。这里全部拒绝，等待以后有足够丰富的数据结构再处理。
+
+## 5.6 现在能直接运行了吗？
+
+运行 `node 03-adapter.mts` 应当正常退出且没有输出。这个模块建立模型集合并导出函数，还没有调用 `run`。继续在当前目录执行下面的探针。
+
+```bash
+node --input-type=module <<'JS'
+import { bindModel } from "./03-adapter.mts"
+const decide = bindModel("lab-b")
+console.log(typeof decide)
+try {
+  await decide([{ role: "user", text: "查版本" }], ["read"])
+} catch (error) {
+  console.log(error.message)
+}
+JS
+```
+
+```text
+function
+未找到模型 lab-b/reader
+```
+
+这正是当前步骤的预期结果。创建闭包成功，第一次真正调用闭包时，集合中还没有注册 B。下一节先手推注册后的执行过程，第 9 节再让程序完整跑起来。
+
 ---
 
-# 6. 一次请求的完整生命周期
+# 6. 从一次用户提问到两次模型请求
 
-将目录中的第二行送入调用链。先只看函数之间传递什么，再考虑返回速度。
+第二讲的程序已经能查到 TypeScript 的声明值。今天只换掉传给 `run` 的模型函数。
+
+假设我们选的是 B 服务的 `reader`。把下面这行当作第 9 节实验的调用示意，先不用新建文件。
+
+```ts
+const task = await run("查版本", bindModel("lab-b"), makeTools("^6.0.0"))
+```
+
+请先猜三个数。
+
+- 调用了几次 `bindModel`？
+- 调用了几次 `models.getModel`？
+- 调用了几次读取文件的函数？
+
+如果你的答案是“一次、一次、一次”，请注意第二个问题。传给 `run` 的函数只创建了一次，循环却可以多次调用它。关键在于**查找模型的代码写在了哪一层函数里**。
+
+## 6.1 完整时序图
 
 ```mermaid
 sequenceDiagram
-    participant App as 调用程序
-    participant C as Models
-    participant P as Provider
-    participant A as 协议实现
-    App->>C: getModel(lab-b, reader)
-    C-->>App: 返回 Model 描述
-    App->>C: completeSimple(model, context)
-    Note over C: 标准化消息，查找 Provider，准备认证
-    C->>P: streamSimple(模型, 消息序列, 选项)
-    P->>A: 选择协议并编码请求
-    A-->>P: 统一事件流
-    P-->>C: 事件与最终消息
-    C-->>App: AssistantMessage
+    actor U as 用户
+    participant R as 第二讲的 run
+    participant B as bindModel 返回的函数
+    participant M as pi-ai 的 Models
+    participant P as lab-b 的模拟服务
+    participant T as 本地 dispatch 与 read
+    U->>R: 查版本
+    R->>B: 第一轮，history 有 1 条，names 是 read
+    B->>M: getModel(lab-b, reader)
+    M-->>B: 模型描述
+    B->>M: completeSimple(model, context)
+    M->>P: req-1，system 与 user
+    P-->>M: 包含工具调用 r1 的响应流
+    M-->>B: AssistantMessage，stopReason 为 toolUse
+    B-->>R: Call，读取 package.json
+    R->>T: dispatch(r1, tools)
+    T-->>R: Result，关联 r1，正文为文件内容
+    R->>B: 第二轮，history 有 3 条，names 仍是 read
+    B->>M: 再次查找 lab-b 的 reader
+    M-->>B: 模型描述
+    B->>M: completeSimple(model, context)
+    M->>P: req-2，前置消息、问题、调用和结果
+    P-->>M: 包含声明值的响应流
+    M-->>B: AssistantMessage，stopReason 为 stop
+    B-->>R: Reply，正文为 ^6.0.0
+    R-->>U: 返回回答、轮次和历史
 ```
 
-## 6.1 第一步：装配
+图里有两种编号。为了方便讲解，我们把两次模型请求分别记为 `req-1` 和 `req-2`。它们是课堂笔记里的编号。工具调用 ID `r1` 则确实出现在消息里。
 
-`createModels()` 创建服务集合。显式注册的对象存入这个集合。两个独立集合可以拥有不同配置，给一个集合注册服务不会自动配置另一个集合。
+为什么要区分它们？
 
-## 6.2 第二步：选型
+第一次请求产生了 `r1`，第二次请求又带上了 `r1`。如果把第二次请求中工具结果的 ID 改成 `r2`，它就再也对不上第一次发出的调用。
 
-`getModel("lab-b", "reader")` 查找的是本地目录条目。这一步既未上传文件，也没有通过一次真实推理证明认证可用。运行时应当在查询失败时给出可理解的错误。
+下面沿着这张图走一遍。每次跨过一条箭头，都检查接收方真正拿到了什么。
 
-## 6.3 第三步：标准化
+## 6.2 第一步：把两个同名模型装进一个集合
 
-若输入有非空的 `systemPrompt` 或工具清单，`createInitialSystemMessage` 生成一条前置消息。用下列示意数据检查输入和输出。
+在第一次提问之前，先做一次配置。两份模型都叫 `reader`，分别属于 `lab-a` 和 `lab-b`。
+
+```ts
+import { models } from "./03-adapter.mts"
+import { fauxProvider } from "@earendil-works/pi-ai"
+
+const a = fauxProvider({ provider: "lab-a", models: [{ id: "reader" }] })
+const b = fauxProvider({ provider: "lab-b", models: [{ id: "reader" }] })
+
+models.setProvider(a.provider)
+models.setProvider(b.provider)
+```
+
+这几行只示意注册动作，不要追加到第 5 节的文件，也不需要在第 9 节重复注册。完整实验会把同一操作放进 register 函数，并为每个模拟服务准备响应脚本。结合 [fauxProvider 的返回值](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/providers/faux.ts#L713-L736)，注意两个看起来很像的值。
+
+| 表达式 | 数据 | 谁需要它 |
+|---|---|---|
+| `b` | 带有状态、脚本设置方法等成员的测试对象 | 实验代码通过它安排响应、检查调用次数 |
+| `b.provider` | 可以注册到集合里的服务对象 | `models.setProvider` |
+| `b.provider.id` | 字符串 `"lab-b"` | 目录查找和服务选择 |
+
+刚注册完，两个服务的 `state.callCount` 都是 0。把目录登记好并没有向任何模型提问。
+
+为了让纸面推演与实验一致，先给 B 准备两步行为。第一次，提出读取请求。第二次，检查工具结果，从返回的 JSON 中取出声明值。第二步应当根据收到的参数计算答案。如果事先把答案也写进脚本，稍后就无法证明模型读到了工具结果。
+
+## 6.3 第二步：把 Provider 的选择交给闭包
+
+回忆第二讲的接口。这里的 `Model` 是一段可以执行的函数。
+
+```ts
+export type Model = (
+  history: Context["history"],
+  names: Context["names"]
+) => Promise<Call | Reply>
+```
+
+而 `models.getModel("lab-b", "reader")` 返回的 Pi 模型描述包含 `provider`、`id`、`api` 等字段。把这个对象直接交给第二讲的 `run`，执行到 `await model(...)` 时就遇到了问题。一个描述对象怎么能被当作函数调用呢？
+
+我们可以在两个接口之间写一个函数。下面是教学伪代码，省略了消息转换和校验的具体实现。这里用 `MiniModel` 代指第二讲的函数类型，`bindModel` 是本讲新增的应用代码。
+
+```ts
+function bindModel(provider: string): MiniModel {
+  // 每次任务各自保存需要重放的原始助手消息
+  return async (history, names) => {
+    const model = models.getModel(provider, "reader")
+    if (!model) throw Error("未找到模型 " + provider + "/reader")
+
+    const context = 转成Pi上下文(history, names)
+    const response = await models.completeSimple(model, context)
+    return 保存必要的原始消息并解码(response)
+  }
+}
+```
+
+完整实现还在外层函数中声明了局部变量 `previous`，供内层函数在两轮之间保存和取回原始助手消息。
+
+这里有两次容易混淆的调用。
+
+1. `bindModel("lab-b")` 执行外层函数。它记住字符串 `"lab-b"`，返回一个函数给 `run`。此时还没有查询目录。
+2. `run` 进入第一轮，执行刚才返回的函数。到这一刻才调用 [getModel](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/models.ts#L526-L528)，先取出指定服务的聊天模型，再按 ID 查找 `reader`。
+
+假设把 `"reader"` 拼成了 `"redaer"`，这一步拿到的是 `undefined`。适配函数可以立刻报告选型错误。此时查看两个服务的计数，应该仍然都是 0。
+
+### 思考：两轮都查询同一个名字，为什么不提前查一次？
+
+这是本讲对查找时机的选择。写在内层，每次模型决策都会查看当前目录。写在外层，闭包保存的将是早先取得的那份模型描述。若两轮之间更换了注册对象，两种写法可能得到不同结果。
+
+本次实验运行期间不变更注册表。即便把查找提前，仍然需要发起两次模型请求。查目录和请求模型是两种独立的动作。
+
+## 6.4 第三步：同一个问题经过三种输入结构
+
+第一轮进入适配函数时，第二讲的程序准备了如下数据。
+
+```json
+{
+  "history": [{ "role": "user", "text": "查版本" }],
+  "names": ["read"]
+}
+```
+
+这里没有系统提示，也没有工具的参数说明。更重要的是，模型拿到的是名称数组，无法从中取得读取文件的 JavaScript 函数。
+
+### 快照 A：适配函数构造 Pi Context
+
+要进入 `pi-ai`，需要把用户消息的 `text` 放进 `content`，补充时间戳，并根据工具名查到对应的工具声明。下面把实验中的 `obj({ path: str() })` 展开为 JSON，方便检查参数定义。用户消息的时间戳取固定教学值。
+
+```json
+{
+  "systemPrompt": "只报告声明值。",
+  "messages": [
+    { "role": "user", "content": "查版本", "timestamp": 1 }
+  ],
+  "tools": [
+    {
+      "name": "read",
+      "description": "读取项目清单",
+      "parameters": {
+        "type": "object",
+        "properties": { "path": { "type": "string" } },
+        "required": ["path"],
+        "additionalProperties": false
+      }
+    }
+  ]
+}
+```
+
+对照 [Tool 和 Context 的类型定义](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/types.ts#L808-L842)。`tools` 让接收者知道能请求一种什么操作、应当给出哪些参数。真正的 `read` 函数仍在 `run` 持有的注册表中。
+
+### 快照 B：模拟服务真正收到的消息
+
+`models.completeSimple` 内部调用 `streamSimple`。沿着 [normalizeContext](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/utils/transcript.ts#L10-L34) 看下去，系统提示和工具声明会被放进一条前置消息中。这一步产生的对象在源码中称为 [TranscriptContext](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/types.ts#L831-L843)，运行时只传递 `messages` 字段。下面把工具声明简写为名称。
 
 ```text
-输入
-  systemPrompt = 只报告声明值
-  tools        = [read]
-  messages     = [user("查版本")]
+messages[0]
+    role          system
+    content       只报告声明值。
+    toolsAdded    [read 的完整声明]
+    timestamp     0
 
-进入 Provider
-  messages[0]  = system(content="只报告声明值", toolsAdded=[read])
-  messages[1]  = user("查版本")
+messages[1]
+    role          user
+    content       查版本
+    timestamp     1
 ```
 
-若已在 `messages` 中放了一条系统消息，又额外传入相同的 `systemPrompt`，就会再加一条。这里没有语义去重。排查重复系统提示词，应先确认调用层是否同时使用了两种表达。
+现在能回答一个调试问题了。为什么在 `run` 入口观察到的初始历史长度为 1，模拟服务却说自己收到了两条消息？
 
-## 6.4 第四步：凭据
+多出来的是这次请求使用的系统消息。它没有被追加进 `run` 的历史。若你担心这条消息漏掉，手工再往 `messages` 里放一份相同的系统消息，同时保留 `systemPrompt`，反而会生成两份。
 
-服务对象描述认证方法，调用时由集合处理请求所需的凭据。离线示例选择不需要密钥的内存实现。真实集成应使用服务支持的凭据来源，避免把密钥写进 `systemPrompt`、模型日志或测试快照。
+## 6.5 第四步：请求进入 B，拿到一项工具调用
 
-## 6.5 第五步：协议
+在 [streamSimple 的请求准备逻辑](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/models.ts#L996-L1016) 中，先标准化上下文，再为这次请求找到当前服务、处理认证并调用服务实现。
 
-下列是查找动作的概念伪代码，省略了异步认证、遥测和错误流封装。
+这里选择的是 Faux Provider。它有自己的内存认证配置，不需要真实 API Key。服务开始处理请求时，从自己的队列中取出一个响应步骤。于是 B 的计数由 0 变为 1，A 仍为 0。
+
+第一步响应可以用 Pi 自带的辅助函数表达。
+
+```ts
+fauxAssistantMessage(
+  fauxToolCall("read", { path: "package.json" }, { id: "r1" }),
+  { stopReason: "toolUse" }
+)
+```
+
+注意显式传入的 `stopReason`。查看 [fauxToolCall 和 fauxAssistantMessage](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/providers/faux.ts#L65-L103)，后者在省略这一选项时默认使用 `"stop"`。只放入工具块，不能指望辅助函数替你判断本轮为什么停止。
+
+调用方等待响应结束，得到的原始助手消息中包含以下字段。这里省略了用量、协议标识和时间戳。
+
+```json
+{
+  "role": "assistant",
+  "provider": "lab-b",
+  "model": "reader",
+  "stopReason": "toolUse",
+  "content": [
+    {
+      "type": "toolCall",
+      "id": "r1",
+      "name": "read",
+      "arguments": { "path": "package.json" }
+    }
+  ]
+}
+```
+
+此时请停一下。能否在任何一条消息里找到 `^6.0.0`？
+
+还不能。模型提出了读取请求，文件内容仍然只存在于 `makeTools` 创建的内存样本中。
+
+## 6.6 第五步：同一份助手消息为什么要保留两种表示？
+
+`run` 需要的是第二讲定义的 `Call`。适配函数检查停止原因、内容块类型、工具名和路径后，把刚才的消息转换成：
+
+```json
+{"role":"assistant","id":"r1","name":"read","path":"package.json"}
+```
+
+逐项比较原始消息和转换后的对象。
+
+| 原始助手消息 | Mini Agent 能取得什么 | 接下来谁用它 |
+|---|---|---|
+| `content[0].id` | `id` | 派发器据此关联结果 |
+| `content[0].name` | `name` | 工具注册表查找函数 |
+| `content[0].arguments.path` | `path` | 本地读取函数 |
+| `api`、`provider`、`model`、其他响应元数据 | Mini 的 Call 没有对应字段 | 适配函数保留原始消息，供下一轮使用 |
+
+本例的 `previous = answer` 保存了收到的完整助手消息。只有第一轮允许一次工具请求，还要求调用 ID 非空、`names` 中确有 `read`、请求的路径恰好是 `package.json`。如果模型要求改读另一个文件，适配函数就会拒绝该响应。这个限制来自教学程序。
+
+这里的单个内容块是实验约定。[Pi 的 AssistantMessage](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/types.ts#L617-L649) 可以包含多种块。面对多次调用、混合块或不完整参数，超出原型支持范围时要明确处理，不能只取第一项就宣称整条响应已被完整转换。
+
+### 为什么不在第二轮把 Call 再反向拼回去？
+
+假设一份消息从 A 来，另一份从 B 来，两者都要求以 `r1` 读取同一路径。转换后，两个 `Call` 完全一样。只靠这个扁平对象，已经无法判断原始响应来自哪家服务。
+
+因此本讲让每个任务各自创建一次 `bindModel`。它保留第一轮 Pi 原始助手消息，供第二轮重放，同时把较小的 `Call` 交给原有循环。一旦跨任务共用同一份可变记录，两个任务都使用 `r1` 时就可能取错历史。
+
+## 6.7 第六步：本地读取产生第一份文件证据
+
+控制权回到第二讲的 `run` 后，还是原来的三步。
+
+```ts
+history.push(action)
+// 此处已经确认 action 是 Call
+const result = await dispatch(action, tools)
+history.push(result)
+```
+
+`dispatch` 用 `"read"` 找到本地函数，把 `"package.json"` 交给它。第二讲的 `makeTools("^6.0.0")` 返回一份带有该声明值的模拟项目。读取成功后，历史中多了一条消息。
+
+```json
+{
+  "role": "toolResult",
+  "toolCallId": "r1",
+  "text": "{\"dependencies\":{\"typescript\":\"^6.0.0\"}}",
+  "isError": false
+}
+```
+
+这是第一次在运行历史中出现文件证据。请注意 `text` 仍然是完整的 JSON 字符串。这里没有提前提取 TypeScript 字段，也没有去掉版本范围前面的 `^`。
+
+**思考：工具读到了声明值，B 是否已经知道了结果？**
+
+还没有。到现在为止，B 只收到了第一份请求。写入本地历史不会主动把内容同步给任何 Provider。下一轮是否真的带上结果，取决于适配函数如何转换新历史。
+
+## 6.8 第七步：用原始调用和本地结果构造第二次请求
+
+第二次调用 `bindModel` 返回的那个函数时，传入的历史长度变成了 3。它再次查询 `lab-b/reader`，再按顺序转换三条消息。
+
+1. **用户问题**。把“查版本”转换为 Pi 用户消息。
+2. **助手调用**。根据本次任务保存的调用记录，重放第一轮原始 `AssistantMessage`。
+3. **工具结果**。保留 `toolCallId` 和 `isError`，从匹配的调用取得工具名，把 Mini 的 `text` 包装成文本内容块。
+
+第三项的关键字段如下。这里把 `Date.now()` 产生的时间戳简写为 1001。完整类型见 [ToolResultMessage](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/types.ts#L672-L699)。
+
+```json
+{
+  "role": "toolResult",
+  "toolCallId": "r1",
+  "toolName": "read",
+  "content": [
+    {"type":"text","text":"{\"dependencies\":{\"typescript\":\"^6.0.0\"}}"}
+  ],
+  "isError": false,
+  "timestamp": 1001
+}
+```
+
+现在把请求在 B 入口处的两份快照并排放好。
+
+| 位置 | req-1 | req-2 |
+|---|---|---|
+| 0 | system，要求只报告声明值，声明 read | 同样的系统指令和能力 |
+| 1 | user，查版本 | user，查版本 |
+| 2 | 无 | assistant，请求 r1 读取 package.json |
+| 3 | 无 | toolResult，带有 r1 的结果和文件内容 |
+
+第二次请求中出现了工具调用。**这是否意味着又要读一次文件？**
+
+要先辨别这条调用来自哪一侧。表中的 `messages[2]` 是作为输入重放的旧决定。它后面已经跟着匹配的结果。只有适配函数交回一个新的 `Call`，`run` 才会再次进入工具派发。本讲的适配器只接受第一轮提出的工具调用，因此第二轮再要求读取会被它拒绝。
+
+## 6.9 第八步：从结果中回答，回到原来的循环
+
+第二个响应脚本现在可以检查最后两条消息。先核对工具名和调用 ID，确认结果成功，再解析文本，读取 `dependencies.typescript`。这次提取发生在模拟服务的脚本里，真实模型如何得出答案并不由这段测试证明。
+
+返回的关键字段为：
+
+```json
+{
+  "role": "assistant",
+  "stopReason": "stop",
+  "content": [{ "type": "text", "text": "^6.0.0" }]
+}
+```
+
+适配函数把它解码成第二讲的 `Reply`。原来的 `run` 追加回答，看到 `"text" in action` 为真，直接返回。
 
 ```text
-model ← 在当前目录用 (provider, id) 查找
-若未找到，报告模型选择错误
-providerObject ← 在注册表中用 model.provider 查找
-若服务采用单一实现，使用该实现
-否则按 model.api 找到该协议的编码器和流处理器
-若该协议没有实现，返回配置错误
+task.answer          ^6.0.0
+task.turn            2
+task.history.length  4
 ```
 
-## 6.6 第六步：结果
-
-收到 `AssistantMessage` 后先看 `stopReason`，再按类型取 `content` 中的块。即使只问一句“版本是多少”，返回内容也可能是工具请求、错误或截断的文本。读取 `content[0].text` 前应完成类型收窄。
-
-## 做一次逆向检查
-
-如果第二张日志显示 `system → user`，第一张只显示 `user`，你可以沿着 `normalizeContext` 找系统消息的来源。当输入中存在 `tools` 却没有显式系统提示时，也要检查前置消息。它可以携带工具声明，即便文字内容为空。
-
-## 6.7 第七步：带着同一份调用记录再次进入模型层
-
-假设首次消息含 `call_001`。交给运行时执行后，调用方再次构造 `Context`。把下列两次输入对齐，查看哪一项首次带来了文件证据。
-
-```text
-请求 r1  [user]
-响应     assistant(toolCall: call_001, read, package.json)
-
-请求 r2  [user, assistant(toolCall: call_001), toolResult(call_001, 5.8.3)]
-响应     assistant(text: 声明值是 5.8.3)
-```
-
-图中省略两次共用的系统消息。第二次会再次完成服务选择、标准化、认证及协议编码。工具调用与结果跨越两条请求，关联 ID 必须能在新协议里配对。模型层本身不会在第一次响应后擅自读取文件或发起第二次推理。
+回到开头的三个问题。创建适配函数 **1 次**，在函数内部查找模型 **2 次**，真实进入这个内存读取函数 **1 次**。另外还有两次 `completeSimple`。若最终版本写成了 `6.0.0`，即使这些次数全对，回答也已经改变了原始声明的意思。
 
 ---
 
-# 7. 怎样观察请求，没有必要记录完整提示词
+# 7. 怎样证明模型切换真的生效了？
 
-给一次路由实验设计下面这份最小观测表。它是课堂的调试格式，字段并非 Pi 自动产生的统一日志。
-
-```text
-请求 r1
-  selected     lab-b / reader
-  receiver     lab-b
-  inputRoles   system → user
-  stopReason   stop
-  outputKinds  text
-```
-
-把 `receiver` 放在服务实现入口采集。若在点击按钮时把 `selected` 的内容再复制一份给 `receiver`，两列就永远相同，无法证明路由正确。
-
-| 症状 | 首个未满足的条件 | 下一步证据 |
-| --- | --- | --- |
-| 服务没有计数，模型查询结果为空 | 候选目录存在目标模型 | 列出目标服务当前的模型 ID |
-| 查询成功，随后服务对象找不到 | 发出请求时 Provider 仍注册 | 检查集合实例及是否刚刚替换或删除 |
-| 已找到 Provider，请求未进入协议实现 | 已完成认证并匹配 API | 只记录错误类别、协议名和调用入口 |
-| 目标服务和请求角色都正确，回答错误 | 发送内容与业务期望一致 | 在无敏感样本上核查遗漏的数据 |
-
-在真实系统中，记录数量也可能被重试放大。先按逻辑请求区分目标服务，再按尝试次数排查重复实际调用。
-
-## 7.1 把请求日志和响应事件放到同一条时间线上
+同事把实验跑了两次，给你看两行输出。
 
 ```text
-应用选择         selected = lab-b/reader
-服务入口         receiver = lab-b，roles = [system, user]
-模型流           start → text_start → text_delta → text_end → done
-调用方           收到 stopReason = stop，content[0].type = text
+lab-b  ^6.0.0
+lab-a  ^6.0.0
 ```
 
-如果最后两行缺失，要先看接收者记录。如果接收者为空，排查注册和凭据。如果入口已经命中，再区分等待首个事件、传输中断、调用方未消费三种情况。这里给出的是普通成功响应的一个示例。准备阶段失败可能直接出现 `error`，下一讲会复现它。
+“两个 Provider 返回的答案都正确，可以合并代码了吗？”
+
+先问一个问题：**左边的服务名是谁写上去的？**
+
+如果输出来自 `console.log(provider, task.answer)`，左边只是调用者希望使用的服务名。哪怕适配函数里永远查询 `lab-b`，这两行仍然可能原样出现。要检查模型选择，得在接收请求的一端再观察一次。
+
+## 7.1 在四个不同的位置留下证据
+
+沿第 6 节的图，从左到右为同一个任务布置四个观察点。
+
+```mermaid
+flowchart LR
+    R[调用者] -->|选择 lab-b| M[适配函数]
+    M -->|查询 reader| P[Provider 回调]
+    P -->|请求 r1| M
+    M -->|Call| R
+    R -->|派发| T[本地 read]
+    T -->|结果| R
+    R -.记录最终回答.-> A[验收断言]
+```
+
+| 位置 | 可以直接取得的值 | 它能证明什么 | 还不能证明什么 |
+|---|---|---|---|
+| 调用者 | `provider`、任务输入 | 计划把请求交给谁 | 实际命中了谁 |
+| 适配函数 | 查到的 `model.provider`、`model.id`、`model.api` | 查到了哪份模型描述 | 服务已经开始处理 |
+| 模拟服务回调 | 注册时捕获的服务名、收到的消息角色与调用 ID | 哪个脚本收到了怎样的输入 | 本地文件实际被读过几次 |
+| 本地 `read` 包装函数 | 执行次数、请求的样例路径 | 本地函数确实被调用 | 结果进入了哪次后续请求 |
+
+为什么把服务名记在回调里更可信？看第 9 节实验里两段代码的作用域。
+
+```ts
+function register(provider: string) {
+  // 为这家服务创建自己的模拟实现
+  // 它的第一个响应回调中执行：
+  // visits.push(provider + ":1")
+  // 它的第二个响应回调中执行：
+  // visits.push(provider + ":2")
+}
+```
+
+这是登记观察点的示意。两个回调使用的 `provider` 来自调用 `register` 时传入的值。选择 B 的任务如果被错误地送往 A，A 的脚本仍会留下 `lab-a:1`，不会因为调用者期望 B 就改变标记。
+
+第 9 节的实验还会在脚本里验证输入角色序列、声明的工具名以及调用与结果的关联。这样可以区分“选对了服务，但服务收到了错误的历史”和“历史是正确的，却送到了错误的服务”。
+
+## 7.2 从两份同样的答案推出不同的结论
+
+把三个任务按顺序放进同一个进程。每次新建 `bindModel` 和本地工具表，复用已经注册好的两家模拟服务。先完成第一行，再填写下一行的预期值。
+
+| 任务 | 选择 | 文件声明 | 此次新增的 visits | 本次读取次数 | 累计调用数 A / B |
+|---|---|---|---|---:|---|
+| 1 | lab-b | `^6.0.0` | lab-b:1，lab-b:2 | 1 | 0 / 2 |
+| 2 | lab-a | `^6.0.0` | lab-a:1，lab-a:2 | 1 | 2 / 2 |
+| 3 | lab-b | `5.8.3` | lab-b:1，lab-b:2 | 1 | 2 / 4 |
+
+**对照一：固定文件，只换服务。** 比较任务 1 和任务 2。回答相同，两次新增的访问记录却来自不同服务。它检验原有循环能否复用，以及两家实现是否都理解同一种工具往返。
+
+**对照二：固定服务，只换文件。** 比较任务 1 和任务 3。两组请求都命中 B，回答随声明从 `^6.0.0` 改为 `5.8.3`。若脚本直接返回上一次答案，第三个任务就会失败。
+
+**对照三：选择不存在的服务。** 在这三个任务之后尝试 `bindModel("typo")` 并交给 `run`。适配函数第一次查询就会发现目标模型不存在。两家服务的计数仍为 2 和 4，本地读取函数也没有理由执行。
+
+### 推演题：如果前两个任务恰好彼此选反呢？
+
+假设第一次错误地交给 A，第二次错误地交给 B。两边都有完整脚本，文件也一样。
+
+```text
+预期    lab-b:1 → lab-b:2 → lab-a:1 → lab-a:2
+实际    lab-a:1 → lab-a:2 → lab-b:1 → lab-b:2
+```
+
+两条路径都可以得到相同答案。等第二个任务结束再检查总量，也都是 `2 / 2`。因此要在每个任务结束后立即检查新增的接收记录和累计计数。若允许并发执行，单纯截取数组最后两项也会失效，应为每次任务和每次请求增加可关联的标识。本讲按顺序执行。
+
+## 7.3 计数增加了，为什么回调里一条记录都没有？
+
+第三个任务之前，实验再次执行了 `b.prepare()`。如果删除这一步，会看到什么？
+
+打开 [faux.ts · 531–549 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/providers/faux.ts#L531-L549)，先看这两行的先后顺序。
+
+```ts
+const step = pendingResponses.shift()
+state.callCount++
+```
+
+第一次请求 B 消耗了队列中的第一个脚本，第二次请求消耗了第二个脚本。运行任务 2 时使用的是 A，它不会替 B 补充脚本。
+
+现在从任务 3 的第一轮开始推演。
+
+1. `models.getModel("lab-b", "reader")` 仍能找到这份描述。
+2. 请求进入 B 的模拟实现，空数组上的 `shift()` 得到 `undefined`。
+3. 接下来仍会执行计数加一。B 的累计调用数从 2 变为 3。
+4. 检测到没有可用响应步骤，模拟实现产生错误终态，错误信息为 `No more faux responses queued`。
+5. 没有可调用的脚本，自然不会新增 `lab-b:1`。适配函数没有交回 `Call`，本次任务的本地读取次数仍为 0。
+
+这里同时出现两个事实：**请求确实进入了 B，B 的业务脚本没有执行。** 两个观察点位于不同的语句，记录的范围也不同。
+
+再看 [setResponses](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/providers/faux.ts#L691-L697)。调用它会替换待处理的响应队列，没有把累计计数清零。所以正常实验第三个任务执行完，B 的计数是 4。
+
+## 7.4 用首个不符合预期的观察点定位故障
+
+先不要修改任何代码。假设同事提供了下面四份独立的故障记录，哪一层值得先查？
+
+| 现象 | 已经确认的事实 | 下一步检查 |
+|---|---|---|
+| `getModel` 返回 `undefined`，两边计数都没动 | 未取得目标模型描述 | 确认集合实例、Provider 名称和模型 ID |
+| 找到了模型，调用时出现 `Unknown provider`，服务没有计数 | 曾经能查到描述 | 检查查找和调用之间是否移除了注册对象 |
+| B 收到了两条系统消息，第一轮就报告角色不符 | 路由已到 B | 检查是否既传了 `systemPrompt`，又自行添加了系统消息 |
+| 第一次读已发生，但第二个服务回调没有执行 | 本地读取已完成 | 先检查原始调用和工具结果是否匹配，再查第二次请求及脚本队列 |
+
+最后一种尤其适合手推。假设调试时把 Mini 结果的 `toolCallId` 改成 `"r2"`，原始助手消息仍保存着 `r1`。第二轮进入适配函数后，目录查询可以成功，组装历史时的匹配检查却会失败。此时 B 只收到过一次请求。若误以为“第二轮开始”就代表“第二次请求已经发出”，会把时间花在检查并不存在的网络问题上。
+
+### 思考：该把文件正文写进路由日志吗？
+
+在本讲的内存样本里，展示 JSON 有助于学习。排查实际服务时，多数路由问题只需要服务标识、模型标识、协议标识、输入角色顺序、调用关联 ID、内容块类型和停止原因。完整文件可能包含项目内部信息，认证字段更不应该出现在这种记录里。
+
+## 7.5 两次响应分别是怎样结束的？
+
+前面一直使用 `await models.completeSimple(...)`。看起来它像一个只返回一次结果的普通函数。打开 [models.ts · 1010–1016 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/models.ts#L1010-L1016)，里面真正执行的只有这样一行。
+
+```ts
+return this.streamSimple(model, context, options).result()
+```
+
+这表示同一次请求已经有一条响应流。调用方选择等待它的最终消息。我们不需要为了取得最终结果再发一次请求。
+
+对照 [Faux Provider 的内容块与终态事件](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/providers/faux.ts#L411-L458)，把两次成功响应内部的事件展开。下图省略不确定数量的增量，`read` 一行属于本地程序。
+
+```text
+req-1
+  start
+  toolcall_start → toolcall_delta … → toolcall_end
+  done，reason = toolUse
+         ↓
+  适配函数交回 Call，run 派发 read，保存结果
+         ↓
+req-2
+  start
+  text_start → text_delta … → text_end
+  done，reason = stop
+         ↓
+  适配函数交回 Reply，run 返回
+```
+
+### 有了完整的参数，为什么还要等响应终态？
+
+仍以第一次请求为例。假设你看到了完整的 `{"path":"package.json"}`，随后收到的终态却是 `length`。工具块看上去和前面成功的例子一样，本轮响应却因长度限制停止。
+
+本讲适配函数同时检查两件事。第一，收到的内容是否符合它支持的单一调用。第二，停止原因是否确实为 `toolUse`。只要第二项不满足，便不会把这个块转换成可执行的 `Call`。第 9 节的第二个实验会用读取计数检验这一点。
+
+反过来，第一次响应即使以 `toolUse` 正常结束，用户的问题仍未得到回答。**内容块结束、一次模型响应结束、一次 Agent 任务结束，分别对应三个观察位置。**
+
+第 04 讲将沿着这些事件研究增量、部分参数和取消。现在先回到请求发出之前，沿源码看清楚：我们选择了 `lab-b/reader`，`pi-ai` 究竟查了哪些表，才把这份上下文交给了正确的实现？
 
 ---
 
 # 8. 源码精读：一次调用中要做几次查找？
 
-请在纸上给这次请求写三个值。`provider = lab-b`、`id = reader`、`api = anthropic-messages`。前两个由用户选择，第三个来自目录中的模型描述。现在打开源码，每遇到一个查找动作，圈出它用了哪一个值。
+先使用第 2 节假设的多协议目录，在纸上给这次请求写三个值。`provider = lab-b`、`id = reader`、`api = anthropic-messages`。前两个由用户选择，第三个来自目录中的模型描述。现在打开源码，每遇到一个查找动作，圈出它用了哪一个值。8.5 再换回实验用的模拟服务。
 
 以下代码摘自 v1.12.0，部分只截取函数内部的相关行，保留变量名，调整缩进。运行实验请用第 9 节的完整文件。
 
@@ -463,6 +1580,19 @@ t4    未进入服务实现，调用方收到错误终态
 
 异常发生在 `lazyStream` 包装的异步回调内。这条路径会把准备失败转换成流错误，`result()` 可取得带 `stopReason = "error"` 的消息。若应用只等 Promise 成功返回就显示“调用成功”，会漏掉这个错误。若服务仍在而认证不可用，则应检查 [applyAuth](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/models.ts#L932-L945) 中的下一道检查。
 
+再沿着 [lazy.ts · 第 80–90 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/api/lazy.ts#L80-L90) 读一遍异常路径。下面摘取关键步骤。
+
+```typescript
+const reason = signal?.aborted ? "aborted" : "error";
+const message = createSetupErrorMessage(model, error, startedAt, reason);
+const event: AssistantMessageEvent = { type: "error", reason, error: message };
+outer.push(event);
+observer?.onEvent?.(event);
+outer.end(message);
+```
+
+流的消费者可以读到 `error` 事件，等待最终结果的调用者则能拿到那条失败消息。第 5 节适配函数检查停止原因后才决定是否返回动作。
+
 ---
 
 ## 8.4 阅读点四：什么时候才会用到 model.api？
@@ -528,18 +1658,31 @@ export function fauxProvider(options: RegisterFauxProviderOptions = {}): FauxPro
 
 把 `core` 理解为保存脚本、模型和执行状态的对象。工厂把它的两个流函数注册为单实现，内存认证返回空认证对象。函数的返回值还暴露 `state` 和 `setResponses`，测试可以从外部操纵、观察这个实现。
 
+继续打开 [createFauxCore · 服务计数](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/providers/faux.ts#L531-L548)。下面两行的顺序决定了我们该怎么理解实验输出。
+
+```typescript
+const step = pendingResponses.shift();
+state.callCount++;
+```
+
+每次进入该模拟流函数时，从队列头部取出一个响应步骤，然后计数加一。即使队列已经为空，计数仍会增加，此后才返回错误。因此计数告诉我们请求到达过几次，不能证明每次都成功。
+
 ```text
-为 A 和 B 各放入一个脚本       A、B 实际调用数为 (0, 0)
-查询模型 lab-b/reader           仍为 (0, 0)
-等待第一次 completeSimple       变为 (0, 1)
-等待另一次 lab-a 的请求          变为 (1, 1)
+为 A 和 B 各放入两步响应      累计调用数 (A, B) = (0, 0)
+查找 B 的 reader             仍为 (0, 0)
+B 第一次返回调用 r1           变为 (0, 1)
+本地执行 read                仍为 (0, 1)
+B 第二次根据结果回答           变为 (0, 2)
+再让 A 完成同一任务            变为 (2, 2)
 ```
 
 ### 观察重点
 
 为什么最后一行还不能证明第一次选择了 B？
 
-如果两次选择都反了，最终总数仍为 `(1, 1)`。因此要么在第一条请求后立即断言计数，要么在各自回调中产生不同的可观察标识。接下来采用第二种方式，再补充总量检查，捕捉意外的重复请求。
+如果两次选择的顺序完全反了，最终总数仍是 `(2, 2)`。第 9 节将为每个服务记录独立的到达顺序，每完成一个任务就验证一次计数。
+
+最后看 [模拟协议标识的生成](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/providers/faux.ts#L461-L463)。默认生成的标识含随机部分。我们验证的是同一套 pi-ai 接口能够切换两个独立的模拟服务。第 3 节的两种外部协议用于理解字段差异，这个实验没有向外部服务发送请求。
 
 ---
 
@@ -562,103 +1705,195 @@ A 读取同一个流。B 调用了两次模型入口，预设队列会消耗两�
 
 # 9. 动手实验
 
-## 实验一：把路由错误变成一个失败断言
+## 实验一：只换服务，仍让同一个 Agent 读取文件
 
-**难度** ★★☆☆☆　**预计时间** 20 分钟　**前置条件** 依照阶段开头配置本地实验目录，无需 API Key。
+**难度** ★★★☆☆　**预计时间** 20 分钟
 
-新建 `03-routing.mts`。先预测最后两次调用分别会让哪一个服务的计数器加一。
+### 步骤一：明确验收条件
+
+打开第 5 节的 `03-adapter.mts`，本实验不要改动它。新文件只导入这个模块导出的 `models` 和 `bindModel`。如果又在实验脚本里调用一次 `createModels()`，就会注册到另一个集合中。
+
+先写下三个必须同时成立的条件。
+
+1. 两家服务必须各自收到用户问题和回填后的历史，不能靠打印用户选择的名字证明命中。
+2. 每次任务恰好读一次，第一次决定不得包含答案。第二次必须从 `r1` 的正文取值。
+3. 同一服务换样本后，最终答案跟着变化；输入不存在的服务名，两个计数器都不能增加。
+
+### 步骤二：编写两家模拟服务和统一调用入口
+
+新建 `03-routing.mts`。先从底部的三行 `await check` 向上读。`check` 用来做断言，实际统一调用入口仍是 `run("查版本", bindModel(provider), tools)`。
+
+第 02 讲的模型从 `history` 中取出 `result.text`。这里的第二个响应回调要找到 `ctx.messages` 中的工具结果，再从 `result.content[0]` 的文本块中读取正文。两者都没有拿到工具内部的文件表。样本版本是 `check` 的局部参数，没有传给模拟服务。
 
 ```ts
 import assert from "node:assert/strict"
-import {
-  createModels, fauxProvider, fauxAssistantMessage, type Context
-} from "@earendil-works/pi-ai"
+import { fauxProvider, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai"
+import { run } from "./agent-loop.mts"
+import { makeTools } from "./tools.mts"
+import { bindModel, models } from "./03-adapter.mts"
 
-const models = createModels()
+const visits: string[] = []
 function register(provider: string) {
   const f = fauxProvider({ provider, models: [{ id: "reader" }] })
   models.setProvider(f.provider)
-  f.setResponses([ctx => {
-    const roles = ctx.messages.map(m => m.role)
-    return fauxAssistantMessage(provider + " " + roles.join(">"))
-  }])
-  return f
+  function prepare() {
+    f.setResponses([
+      ctx => {
+        visits.push(provider + ":1")
+        const [sys, user] = ctx.messages
+        assert.deepEqual(ctx.messages.map(m => m.role), ["system", "user"])
+        assert.ok(sys.role === "system" && sys.toolsAdded?.[0].name === "read")
+        assert.equal(sys.content, "只报告声明值。")
+        assert.ok(user.role === "user" && user.content === "查版本")
+        return fauxAssistantMessage(
+          fauxToolCall("read", { path: "package.json" }, { id: "r1" }),
+          { stopReason: "toolUse" }
+        )
+      },
+      ctx => {
+        visits.push(provider + ":2")
+        const roles = ctx.messages.map(m => m.role)
+        assert.deepEqual(roles, ["system", "user", "assistant", "toolResult"])
+        const [, , assistant, result] = ctx.messages
+        assert.ok(assistant.role === "assistant")
+        const call = assistant.content[0]
+        assert.ok(call?.type === "toolCall" && call.id === "r1")
+        assert.ok(result.role === "toolResult" && result.toolCallId === call.id)
+        assert.equal(result.toolName, "read")
+        if (result.isError) return fauxAssistantMessage("无法读取声明")
+        const body = result.content[0]
+        assert.ok(body?.type === "text")
+        return fauxAssistantMessage(JSON.parse(body.text).dependencies.typescript)
+      }
+    ])
+  }
+  return { prepare, state: f.state }
 }
 
 const a = register("lab-a")
 const b = register("lab-b")
-const input: Context = {
-  systemPrompt: "只报告声明值。",
-  messages: [{
-    role: "user", timestamp: Date.now(),
-    content: '请看 {"dependencies":{"typescript":"5.8.3"}}'
-  }]
+const counts = () => [a.state.callCount, b.state.callCount]
+
+async function check(provider: string, version: string, expected: number[]) {
+  const tools = makeTools(version)
+  const read = tools.get("read")!
+  let reads = 0
+  tools.set("read", async path => { reads++; return read(path) })
+  const task = await run("查版本", bindModel(provider), tools)
+  assert.equal(task.answer, version)
+  assert.equal(task.turn, 2)
+  assert.equal(reads, 1)
+  assert.deepEqual(visits.slice(-2), [provider + ":1", provider + ":2"])
+  assert.deepEqual(counts(), expected)
+  console.log(provider, task.answer, "读取", reads, "累计请求", counts().join("/"))
 }
 
-async function ask(provider: string) {
-  const model = models.getModel(provider, "reader")
-  assert.ok(model, "未找到目标模型 " + provider)
-  const result = await models.completeSimple(model, input)
-  assert.equal(result.stopReason, "stop", result.errorMessage)
-  const block = result.content[0]
-  assert.ok(block?.type === "text")
-  return block.text
-}
-
-assert.equal(await ask("lab-b"), "lab-b system>user")
-assert.equal(await ask("lab-a"), "lab-a system>user")
-assert.deepEqual([a.state.callCount, b.state.callCount], [1, 1])
-await assert.rejects(ask("typo"), /未找到目标模型/)
-console.log("两条路由正确，Provider 均收到 system 和 user")
+a.prepare()
+b.prepare()
+await check("lab-b", "^6.0.0", [0, 2])
+await check("lab-a", "^6.0.0", [2, 2])
+b.prepare()
+await check("lab-b", "5.8.3", [2, 4])
+await assert.rejects(run("查版本", bindModel("typo"), makeTools()), /未找到模型/)
+assert.deepEqual(counts(), [2, 4])
 ```
 
-运行 `node 03-routing.mts`。这里故意让模拟服务回显角色序列，以便观察输入形状。输出中的 `system` 来自便利字段 `systemPrompt`，你没有在 `messages` 数组中手写它。
+### 步骤三：运行并逐行对账
 
-**破坏实验**　把第二个 `ask("lab-a")` 换成 `ask("lab-b")`，保留所有断言。先判断是服务 A 的计数异常，还是服务 B 的预设队列耗尽先暴露问题。再把查询中的 `reader` 改成 `writer`，对照错误位置。
+执行 `node 03-routing.mts`。预期看到：
 
-<details>
-<summary>实验复盘与验收</summary>
+```text
+lab-b ^6.0.0 读取 1 累计请求 0/2
+lab-a ^6.0.0 读取 1 累计请求 2/2
+lab-b 5.8.3 读取 1 累计请求 2/4
+```
 
-第二次请求服务 B 时，其唯一的响应已被消费，先触发 `stopReason` 检查。把模型名改错则会在 `getModel` 返回后被 `assert.ok` 拦住，根本不用发请求。前者是测试数据准备问题，后者是目录查询问题。两者都没有调用真实模型。
+从第一行开始核对。最后一列的顺序固定为 A/B，读取次数则在每次任务开始时重新计数。
 
-判断是否学会本讲，可以尝试添加第三个服务 C。要求查询与断言仍然通过，`ask` 函数内部没有任何按厂商名称分支的判断。把结果换成固定字符串 `5.8.3` 后，再解释为什么这个测试还不能证明服务会分析依赖文件。
+| 时刻 | A 剩余步骤 | B 剩余步骤 | 这个时刻能够证明什么 |
+|---|---:|---:|---|
+| 首次调用前 | 2 | 2 | 双方都准备了两步脚本 |
+| B 完成首轮 | 2 | 1 | 模型请求读取，未生成版本回答 |
+| B 完成第二轮 | 2 | 0 | 两次请求都由 B 接收 |
+| A 完成任务 | 0 | 0 | 相同问题切到 A，读取次数仍为 1 |
+| 重新执行 `b.prepare()` | 0 | 2 | 补充脚本，累计计数不归零 |
+| B 完成第二个任务 | 0 | 0 | 第三次任务使用新样本，答案变成 5.8.3 |
+| 查找 `typo` | 0 | 0 | 查找失败，服务计数未增加 |
 
-</details>
+**回到开篇。** 如果答案正确，却错误地一直请求同一个服务，哪条证据能揭穿它？看 `visits`。它在实际响应回调中写入身份。若在 `check` 里直接写入参数 `provider`，就只能证明用户想选谁。
 
-## 逐行复盘第一次实验
+### 步骤四：每次只破坏一处
 
-| 到达的位置 | 服务 A 剩余脚本 | 服务 B 剩余脚本 | 可观察的数据 |
-| --- | ---: | ---: | --- |
-| 两次 `register` 结束 | 1 | 1 | 各自有名为 reader 的模型 |
-| `getModel("lab-b", "reader")` 后 | 1 | 1 | 只拿到了模型描述 |
-| `await ask("lab-b")` 后 | 1 | 0 | `lab-b system>user` |
-| `await ask("lab-a")` 后 | 0 | 0 | `lab-a system>user` |
-| `ask("typo")` 被拒绝后 | 0 | 0 | 不产生第三次服务调用 |
+在练习副本里分别尝试以下改动，每次验证后还原。
 
-闭包中的 `provider` 来自注册动作，因此响应能标记真正命中的脚本。若只是回显 `ask` 的参数，即使分发错误，日志也可能和预期一致。要检验路由，观察点应放在接收请求的一侧。
+| 改动 | 先做预测 | 怎样核对 |
+|---|---|---|
+| 把 `bindModel(provider)` 的调用改成 `bindModel("lab-a")` | 第一次仍能答对吗？ | 答案仍为 ^6.0.0，接收端访问顺序断言失败 |
+| 删除第二次 `b.prepare()` | 最后一次 B 会读取文件吗？ | 没有脚本能返回调用，第一次请求就失败 |
+| 把第二个回调的答案写死为 `"^6.0.0"` | 前两组能揭穿吗？ | 第三组才会因为样本变化而失败 |
+| 把结果中的 `toolCallId` 换成 `"other"` | 影响第一轮吗？ | 第一轮已结束，第二轮接收侧的配对断言拒绝这份结果 |
 
-## 实验二：接入一个自定义 Provider
+第四项在 `03-adapter.mts` 中临时更改发给 Pi 的结果字段，保留本地 `history`。这样你可以区分“本地已经配对”和“服务接收到的消息仍然配对”。如果回调内部抛出的异常被包装成错误消息，先检查错误文本，再回到对应的断言。
 
-**难度** ★★★☆☆　**预计时间** 20 分钟　**前置条件** 依照阶段开头配置本地实验目录，无需 API Key。
+## 实验二：接入自己的 Provider，拒绝截断的工具调用
 
-设想你需要支持内部网关。它已经有可用的协议实现，你只想验证在网关这一层收到的消息。我们使用模拟 provider 的流函数作为内存后端，另行创建自己的 `createProvider` 包装层。这个例子不连接外部端点。
+**难度** ★★★★☆　**预计时间** 15 分钟
 
-新建 `03-provider.mts`，运行 `node 03-provider.mts`。
+### 步骤一：为什么已经有了两个模拟服务，还要再做一个？
+
+上一组实验使用 `fauxProvider` 提供的完整服务。现在我们需要在真正发送前观察消息，并为内部网关声明自己的目录和认证入口。我们复用模拟后端现有的流函数，用 `createProvider` 装配一个新的服务对象。协议层仍在内存中执行，暂时不用自己解析网络字节。
+
+```mermaid
+flowchart LR
+    A[上一讲的 run] --> B[bindModel]
+    B --> C[models]
+    C --> D[新注册的 course 网关]
+    D --> E[记录角色序列]
+    E --> F[模拟后端的流函数]
+    F -->|最终消息| B
+```
+
+先观察三项变化。
+
+- `backend` 只负责响应脚本和底层计数。
+- `gateway` 才是注册到 `models` 的 Provider。`observed` 记录经过它的 `streamSimple` 的请求。
+- 前两个响应完成一个正常任务。第三个响应保留相同的 `read` 块和参数，只把停止原因变成 `length`。
+
+### 步骤二：保持上层接口不变
+
+把下面代码保存为 `03-provider.mts`，作为独立进程执行。它会重新导入适配模块，不依赖实验一在进程内留下的注册表。
 
 ```ts
 import assert from "node:assert/strict"
 import {
-  createModels, createProvider, fauxProvider, fauxAssistantMessage,
-  type Context, type ProviderStreams
+  createProvider, fauxProvider, fauxAssistantMessage, fauxToolCall,
+  type ProviderStreams
 } from "@earendil-works/pi-ai"
+import { bindModel, models } from "./03-adapter.mts"
+import { run } from "./agent-loop.mts"
+import { makeTools } from "./tools.mts"
 
 const backend = fauxProvider({ provider: "course", models: [{ id: "reader" }] })
-backend.setResponses([fauxAssistantMessage("第一次"), fauxAssistantMessage("第二次")])
-const observed: string[][] = []
+const requestRead = () => fauxAssistantMessage(
+  fauxToolCall("read", { path: "package.json" }, { id: "r1" }),
+  { stopReason: "toolUse" }
+)
+backend.setResponses([
+  requestRead(),
+  ctx => {
+    const result = ctx.messages.at(-1)
+    assert.ok(result?.role === "toolResult" && result.toolCallId === "r1")
+    assert.ok(!result.isError && result.content[0]?.type === "text")
+    return fauxAssistantMessage(JSON.parse(result.content[0].text).dependencies.typescript)
+  },
+  { ...requestRead(), stopReason: "length" }
+])
+
+const observed: string[] = []
 const api: ProviderStreams = {
   stream: (m, c, o) => backend.provider.stream(m, c, o),
   streamSimple: (m, c, o) => {
-    observed.push(c.messages.map(x => x.role))
+    observed.push(c.messages.map(x => x.role).join(">"))
     return backend.provider.streamSimple(m, c, o)
   }
 }
@@ -668,38 +1903,72 @@ const gateway = createProvider({
   auth: { apiKey: { name: "内存样本", resolve: async () => ({ auth: {} }) } },
   api
 })
-const models = createModels()
 models.setProvider(gateway)
-const model = models.getModel("course", "reader")
-assert.ok(model)
-const input: Context = {
-  messages: [{ role: "user", content: "查版本", timestamp: 1 }]
-}
-for (const request of [input, { ...input, systemPrompt: "只报版本" }]) {
-  const answer = await models.completeSimple(model, request)
-  assert.equal(answer.stopReason, "stop", answer.errorMessage)
-}
-assert.deepEqual(observed, [["user"], ["system", "user"]])
-assert.equal(input.messages.length, 1)
+const selected = models.getModel("course", "reader")
+assert.ok(selected)
+const tools = makeTools("^6.0.0")
+const read = tools.get("read")!
+let reads = 0
+tools.set("read", async path => { reads++; return read(path) })
+
+const ok = await run("查版本", bindModel("course"), tools)
+assert.equal(ok.answer, "^6.0.0")
+assert.equal(reads, 1)
+assert.deepEqual(observed, ["system>user", "system>user>assistant>toolResult"])
+console.log(ok.answer, observed.join(" / "))
+
+await assert.rejects(run("查版本", bindModel("course"), tools), /length/)
+assert.equal(reads, 1)
+assert.equal(backend.state.callCount, 3)
+console.log("截断后的累计读取次数", reads)
 
 models.deleteProvider("course")
-const gone = await models.completeSimple(model, input)
+const gone = await models.completeSimple(selected, {
+  messages: [{ role: "user", content: "查版本", timestamp: 1 }]
+})
 assert.equal(gone.stopReason, "error")
-assert.equal(backend.state.callCount, 2)
-console.log(observed, gone.stopReason)
+assert.equal(backend.state.callCount, 3)
+console.log("移除后", gone.stopReason, "累计请求", backend.state.callCount)
 ```
 
-**步骤一**　区分两个对象。`backend` 保存预设的两条响应，`gateway` 是应用实际注册的服务。这里只有包装层拥有 `observed`。将 `models.setProvider(gateway)` 改成 `models.setProvider(backend.provider)`，判断两个响应是否仍能成功，观测列表会不会为空。
+### 步骤三：核对成功、截断和移除三条路径
 
-**步骤二**　比较有无 `systemPrompt` 时的数组。第一次只有用户消息，第二次在前面多了系统消息。`input.messages` 的长度仍然为 1，证明这条路径没有在原始数组上插入一项。这个断言不能证明消息内容被深拷贝。
+执行 `node 03-provider.mts`。
 
-**步骤三**　移除服务后继续使用原先的模型对象。查询时模型存在，发出最后一次请求时服务却已不存在。`completeSimple` 拿到失败终态，后端计数不变。不要把错误一律归因为网络连接失败。
+```text
+^6.0.0 system>user / system>user>assistant>toolResult
+截断后的累计读取次数 1
+移除后 error 累计请求 3
+```
 
-**拓展**　将相同的只读统计放到 `stream` 上，改用 `complete` 再跑两次。比较 [两组入口](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/models.ts#L966-L1016)。当业务方可选择专用协议选项时，只包装 `streamSimple` 是否足够？
+第一行是同一个任务里两次进入网关时的角色序列。第二次任务仅产生一个截断响应。第三次操作使用之前缓存的模型对象，刻意绕过 `bindModel` 内的重新查找，验证第 8.3 节的问题。
 
-## 交付检查
+| 操作完成后 | 网关入口累计次数 | 后端累计次数 | 本地累计读取 | 结果 |
+|---|---:|---:|---:|---|
+| 正常任务 | 2 | 2 | 1 | 得到声明值 |
+| 同样的调用块，停止原因为 length | 3 | 3 | 1 | 适配函数拒绝返回 Call |
+| 删除 Provider，再用旧模型描述请求 | 3 | 3 | 1 | 准备阶段返回错误终态 |
 
-实验一交付两项证据，两个接收者的名字和各自的调用计数。实验二交付三项证据，有无 `systemPrompt` 时的两份输入、移除服务后的错误终态、后端计数保持在 2。若第三条调用仍然成功，先检查实际注册的集合是不是执行删除操作的那个集合。
+**为什么截断时没有第二次读取？**
+
+一旦传给 `run` 一个合法的 `Call`，上一讲的循环就会派发它。循环没有收到供应商的停止原因。我们必须在把 `AssistantMessage` 缩减为 `Call` 之前检查终态。本讲选择直接抛错。回顾第 02 讲 8.5，Pi 内核对截断调用可以生成失败结果，这两种处理方式都不会直接执行截断的调用。
+
+### 步骤四：证明自己写的网关确实参与了调用
+
+将 `models.setProvider(gateway)` 临时改成 `models.setProvider(backend.provider)`。先猜三件事。版本能否答对？工具执行几次？`observed` 里有几条记录？
+
+<details>
+<summary>展开参考答案</summary>
+
+同一后端仍能返回正确版本，本地读取一次。但请求绕过了我们定义的包装层，`observed` 为空。程序应当在比较角色序列时失败。把代码还原再跑一次。只检查最终文本无法发现这个错误。
+
+</details>
+
+**扩展练习**　`ProviderStreams` 还接收 `stream`。如果调用方改用 `complete`，只包装 `streamSimple` 能记录全部请求吗？回到 [models.ts 的两组入口](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/models.ts#L966-L1016) 对照。`complete` 使用 `stream`，要观察那条路径也得在相应入口记录。
+
+### 两个实验的交付物
+
+请留下三行 A/B 计数、一张第二次请求的消息表和一次截断时的读取计数。向同伴演示改错服务和改错停止原因分别会在哪一层暴露。
 
 ---
 
@@ -725,19 +1994,30 @@ console.log(observed, gone.stopReason)
 
 # 11. 本讲知识地图
 
-```text
-选择模型
-├── Models 持有注册表
-│   └── (provider, id) 定位同名模型
-├── Context 转入 TranscriptContext
-│   └── 便捷字段变为系统消息
-├── Provider 准备请求
-│   ├── 认证、端点与能力
-│   └── 单协议实现或 api 映射
-└── 请求的两种读取方式
-    ├── stream / streamSimple 观察事件
-    └── complete / completeSimple 获取最终结果
+```mermaid
+mindmap
+  root((统一模型调用))
+    保留第二讲
+      run 和工具表
+      Call 与 Reply
+    选择模型
+      Models 注册目录
+      provider 与 id
+      输入能力
+    翻译消息
+      Mini 历史
+      Context
+      TranscriptContext
+    服务接入
+      Provider 认证与请求
+      单实现或 api 映射
+    验收
+      真实接收者
+      调用结果配对
+      停止原因与执行次数
 ```
+
+---
 
 # 12. 课后练习
 
@@ -748,6 +2028,8 @@ console.log(observed, gone.stopReason)
 3. 目录查询成功可以证明认证可用吗？
 4. 获取最后一条消息前必须遍历流吗？
 5. 只有工具、没有系统文字时，接收方第一个角色是什么？
+6. 为什么上一讲的 `Model` 可以直接调用，这一讲的 `selected` 却不能？
+7. 为什么必须为每次运行单独创建适配函数？
 
 <details>
 <summary>点击查看参考答案</summary>
@@ -757,6 +2039,8 @@ console.log(observed, gone.stopReason)
 3. 查询只访问本地目录。请求时还要按服务查找、解析认证并选择协议。
 4. 可直接使用 `completeSimple` 或在已有流上等待 `result()`。
 5. 非空工具列表会生成带 `toolsAdded` 的 system 消息。
+6. 前者是函数类型，后者是描述对象，需由集合通过服务实现发出请求。
+7. 本讲的闭包保存当前任务第一轮的原始消息。若并发任务共用它，即使 ID 相同也可能取错记录。
 
 </details>
 
@@ -823,21 +2107,56 @@ console.log(observed, gone.stopReason)
 
 # 14. 本讲总结
 
-目录查询解决“选谁”，Provider 解决“通过谁调用”，API 实现解决“用什么格式通信”。切换模型时应同时检查目标身份、输入能力和执行结果。仅凭一段看起来正确的文字，无法证明软件选对了服务。
+第 02 讲，我们让 Mini Agent 学会了读取 `package.json`。这一讲，我们保留原来的工具和运行循环，让它可以切换模型，完成同一个任务。
 
-请合上源码，从 `getModel` 开始重画一次成功调用，再在图上标出模型缺失与 Provider 被删除的两处差异。能够根据两份失败记录定位到不同的组件，才算完成本讲。
+其中最重要的知识可以归纳为五点。
 
-回顾时再写下三条能够直接用于代码审查的规则。
+**第一，统一的模型接口让 Agent Loop 可以复用。**
 
-- 每次请求记录选择结果和独立采集的实际接收者。二者都能核对，路由测试才有意义。
-- 先区别应用的 `Context` 和服务接收的消息，再排查系统提示重复与工具遗漏。
-- 目录命中、协议可用、终态成功分别需要证据。缺少其中一项，应说明已经验证到哪一步。
+无论选择哪家服务，`run` 收到的决定仍然只有两种。收到 `Call` 就执行工具，收到 `Reply` 就返回答案。
+
+**第二，选择模型时，需要同时确定服务和模型 ID。**
+
+两家服务都可以提供名为 `reader` 的模型。指定 `lab-b/reader`，才能在模型目录中找到我们想用的那一个。
+
+**第三，统一的消息结构让运行循环不必关心协议差异。**
+
+不同服务表达工具参数的方式可能不同。经过协议适配后，程序可以从 Pi 的 `toolCall` 内容块中取得工具名、参数和调用 ID。
+
+**第四，调用 ID 把两轮模型请求连接起来。**
+
+第一轮，模型提出读取请求 `r1`。第二轮，模型看到原来的调用和带有同一编号的工具结果，才有了回答版本问题的依据。
+
+**第五，验证模型切换，既要看答案，也要看请求去了哪里。**
+
+两家服务都能回答 `^6.0.0`。只有核对接收端的调用记录，才能确认切换后两轮请求都到了选定的服务。
 
 ---
 
 # 15. 下一讲预告
 
-服务端开始返回数据后，界面可能很快就显示了一个完整的 JSON 参数对象。此时执行 `read` 是否安全？第 04 讲用同一份参数生成正常完成、长度截断和主动取消三种结果。你将自己编写一个能实时展示进度、又能识别最终状态的事件消费者。
+## 第 04 讲：流式响应与事件驱动机制
+
+本讲通过 `completeSimple` 等待完整的模型响应。下一讲，我们将换用 `streamSimple`，看看同一次读取请求是怎样逐步生成的。
+
+```text
+收到工具名 read → 收到参数片段 → 拼出完整路径 → 收到响应结束事件
+```
+
+如果路径已经拼好，连接却在最后一步断开，Agent 还能执行这次读取吗？
+
+我们将围绕这个问题，依次学习以下内容。
+
+| 学习内容 | 需要解决的问题 |
+|---|---|
+| Streaming API | 为什么回答还没生成完，界面就能显示文字？ |
+| EventStream | 来不及处理的事件暂时存在哪里？ |
+| 异步迭代器 | 如何按顺序读取事件并等待下一段内容？ |
+| 文本增量与工具参数拼接 | 如何把片段还原成文字和工具调用？ |
+| Token 用量统计 | 为什么事件数量不等于 Token 数量？ |
+| 异常处理与取消 | 如何识别截断、断流和主动取消？ |
+
+最终，我们将实现一个支持文本增量和工具调用事件的模拟模型服务，验证什么时候可以展示预览，什么时候才能把调用交给运行循环。
 
 [继续学习第 04 讲](#lesson-04)
 
