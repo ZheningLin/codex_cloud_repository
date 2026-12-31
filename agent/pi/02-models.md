@@ -2164,19 +2164,21 @@ mindmap
 
 <a id="lesson-04"></a>
 
-# 第 04 讲：流式响应与事件驱动
+# 第 04 讲：流式响应与事件驱动机制
 
 > **课程名称**：《Pi Agent 框架深度解析：从极简内核到可扩展 Agent》  
 > **课程阶段**：第二阶段 · 模型如何接入 Pi  
 > **源码版本**：[Pi v1.12.0](https://github.com/earendil-works/pi/tree/v1.12.0)  
-> **预计学习时间**：120 分钟  
+> **预计学习时间**：150 分钟<br>
 > **难度等级**：★★★☆☆
 
 ---
 
 ## 0. 本讲导读
 
-你的终端已经显示出 `read({"path":"package.json"})`。网络在这一刻断开，用户却看见“文件读取成功”。检查调用计数器发现，读取函数一次都没有运行过。
+第 03 讲的 `bindModel` 等到整条响应返回，才把一次 `read` 交给 `run`。现在产品有了新要求。用户希望一边等，一边看清模型准备读哪个文件。我们还要保住上讲的约束，失败的请求不能触发读取。
+
+假设你的终端已经显示出 `read({"path":"package.json"})`。网络在这一刻断开，用户却看见“文件读取成功”。检查调用计数器发现，读取函数一次都没有运行过。
 
 这类错误通常出现在两个状态交界处。界面把“收到了一条完整工具请求”显示成“工具已经执行”。本讲将从流里第一个字节开始，画出哪些时刻可以展示、哪些时刻可以判断、哪些判断仍需等待下一层。
 
@@ -2190,12 +2192,12 @@ mindmap
 
 ### 0.2 本讲学习路线
 
-| 120 分钟 | 任务 | 交付 |
+| 150 分钟 | 任务 | 交付 |
 | --- | --- | --- |
 | 15 分钟 | 手动拆分参数 | 一份预览表 |
 | 25 分钟 | 梳理流的状态、事件与层次 | 两层状态图 |
 | 25 分钟 | 精读队列实现 | 生产者和消费者时序 |
-| 40 分钟 | 编写两个流消费实验 | 四种真实的测试终态 |
+| 70 分钟 | 从消费流到自己编写模拟服务 | 四种终态下的读取次数 |
 | 15 分钟 | 评估计量和恢复 | 一页故障分析 |
 
 ---
@@ -2246,7 +2248,21 @@ const finalMessage = await stream.result()
 3. 迭代结束后读取同一对象的 `result()`，取得整条助手消息。对错误流同样检查它的 `stopReason`。
 4. 如果为了得到最后一行结果又调用了一次模型接口，你就会多发一个请求。
 
-## 两个方向的等待
+## 2.1 第 03 讲已经用到流了吗？
+
+先预测。如果把第三讲对 `completeSimple` 的调用换成 `streamSimple`，要不要重写 Provider？
+
+打开 [models.ts 的两个入口](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/models.ts#L996-L1016)。在 `completeSimple` 的方法体里只有这一行。
+
+```ts
+return this.streamSimple(model, context, options).result();
+```
+
+因此上讲的调用也经过流。区别在于调用方只拿走了最后的消息。把这一行拆开，在 `result()` 前插入上面的读取循环，便能同时获得过程和结果。用纸盖住最后一行，再问自己，`text_delta` 中能找到费用、停止原因和最终工具参数吗？
+
+还有一处需要调整。上讲练习要求 `answer.content.length === 1`。本讲故意在调用前加一段解释。原样套用那个条件会拒绝本讲的正常响应。实验四会保留“只能有一个调用”，同时允许一段说明文字。
+
+## 2.2 两个方向的等待
 
 ```mermaid
 sequenceDiagram
@@ -2286,6 +2302,29 @@ flowchart TD
 底层读取有可能恰好切在多字节字符中间。协议客户端需要保留未完成的输入，适配器再把服务自己的事件名称映射成统一类型。以 [Responses 工具参数事件](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/api/openai-responses-shared.ts#L755-L789) 为例，服务传来 `response.function_call_arguments.delta`，上层不需要为这个字符串编写专门分支。换一个供应商时，业务侧仍然消费 Pi 的事件。
 
 再做一次反向定位。某个服务商的 SDK 把工具参数增量改了名字，但其他服务仍然正常，应该先查对应协议的转换。所有服务在终端都会重复输出最后一个词，则先检查应用是否把 `text_end` 又追加到已完成的预览后。相同症状只有在同一层都能复现时，才值得从共享实现开始排查。
+
+---
+
+## 3.1 在纸上拆开一次网络读取
+
+假设一个教学服务用 SSE 传来两条数据。下面每行末尾的 `\n` 表示换行，空行将事件分开。这个格式用来说明分帧，真实服务的字段由各自的协议定义。
+
+```text
+读取 A    data: {"delta":"先
+读取 B    查"}\n\ndata: {"delta":"版本"}\n
+读取 C    \n
+```
+
+A 结束时连第一个 JSON 都不完整。B 结束时第一个事件已经可以交付，第二个 JSON 虽然能解析，却还缺一个空行。C 到来才分派第二个事件。将三次读取合在一起，依然是两个事件。把 A 和 B 的边界再向左移动一个字节，甚至可能切在“先”的编码内部。
+
+| 层次 | 需要保留什么 | 正确交付的时机 |
+|---|---|---|
+| UTF-8 解码 | 上一段末尾未完整的字节 | 凑出字符后交给分帧器 |
+| SSE 分帧 | 未终止的行与本事件的字段 | 读到空行，按协议合并数据行 |
+| Provider 适配 | 事件所属的响应和块 | 根据服务事件种类生成 Pi 事件 |
+| 业务代码 | 本次请求每一块的预览 | 更新界面，再等待响应终态 |
+
+若你用现成 SDK，前两行通常已经由它处理。不要再对 Pi 的 `delta` 切 SSE 的空行，文本本来就可能包含两段自然段。
 
 ---
 
@@ -2341,7 +2380,7 @@ stateDiagram-v2
 
 [事件类型定义](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/types.ts#L843-L877) 中，`partial` 表示正在变化的响应对象。它可能被后续更新复用。若把同一对象引用反复存入日志，回头查看时可能所有记录都像最终状态。排查问题时保存事件名、索引、增量长度与当时的必要字段，避免记录完整文件内容。
 
-## 一个容易忽略的调试陷阱
+## 5.1 一个容易忽略的调试陷阱
 
 如果你把每一帧引用都存进数组，等流结束后再展开查看，有可能发现第一帧里也出现了最后一段文字。调试时记录某一时刻的派生值，例如 `partial.content.length`、`contentIndex` 和 `delta.length`。对于必须回放完整内容的教学样本，再在当时复制对象。不要默认把用户文件或完整工具参数写进日志。
 
@@ -2512,6 +2551,22 @@ next()  → 读 A，剩 B           此时 queue=[]，waiting=[]
 为什么 `waiter` 收到 `done: false`，即使传来的事件正好叫 `done`？
 
 这里有两层协议。`IteratorResult.done` 表示“本次还有没有元素可读”。终态事件本身仍是一个有效元素，消费者应有机会读取它。`event.type === "done"` 表示“模型流正常给出了结束事件”。下一次取值且队列已空时，迭代器才可以宣布没有元素。
+
+---
+
+### 再往下一层，看队列为什么不需要每次移动所有元素
+
+读 [FifoQueue 的两个数组](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/utils/event-stream.ts#L3-L23)。入队时向 `incoming` 追加。出队先看 `outgoing` 是否为空，只有空了才把前者逐项弹出，压到后者。两次栈操作让最早入队的元素回到最上面。
+
+| 操作后 | incoming | outgoing（右端先出） | 本次取到 |
+|---|---|---|---|
+| 依次写 A、B | A B | 空 | 无 |
+| 读一次 | 空 | B | A |
+| 写入 C | C | B | 无 |
+| 再读一次 | C | 空 | B |
+| 最后读一次 | 空 | 空 | C |
+
+若每次出队都把 `incoming` 倒过去，第四行就会先读到 C。这个实现保证了顺序，但没有在积压达到上限时阻塞生产者。慢速终端应考虑合并绘制，仍按顺序消费事件。
 
 ---
 
@@ -2774,7 +2829,7 @@ for (const kind of ["normal", "length", "cancel"] as const) {
 
 这三次各自创建模拟后端，是为了避免前一个测试消耗响应队列，进而污染下一个测试。若想观察生成期间取消，可以给 `fauxProvider` 传入 `tokensPerSecond: 10`，并在首次 `toolcall_delta` 到达时调用 `controller.abort()`。用足够长的参数保证多次分片，再检查取消前后已经收到哪些事件。不要把取消前必定有几个片段写入断言。
 
-## 故障对照表
+## 前两个实验的故障对照表
 
 每次只注入一种故障。先记录原有断言怎样失败，再用表中的预期替换与故障直接冲突的正常路径断言。下一次实验前恢复原样。
 
@@ -2795,6 +2850,187 @@ for (const kind of ["normal", "length", "cancel"] as const) {
 观察 [Usage](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/types.ts#L485-L514) 的 `input`、`output`、`cacheRead`、`cacheWrite`、`totalTokens` 与 `cost`。`reasoning` 是输出的子集，不能再叠加一次。Faux Provider 使用估算值，不能据此预测真实账单。若每次 UI 刷新都累加同一份累计用量，结果也会偏大。按每次请求的最终用量记一次，再按任务汇总。
 
 </details>
+
+---
+
+## 实验三：亲手实现流式模型服务
+
+把两个现成模拟器实验里的生产端换成自己的实现。先写输入输出契约。输入是故障模式和取消信号，输出是 Pi 可直接迭代的 `AssistantMessageEventStream`。这次只实现本地响应生产，不开 HTTP 端口。上一讲已经练过注册，这里可以直接测试生产函数。
+
+### 第一步，确定要在哪个时刻制造故障
+
+对照第 6 节十行表。前九行完全一样，只有第十行改变。为保证消费者能在第九行按下停止键，我们用 Node 的 `setImmediate` 在最后一次推送之前交还控制权。设想连续同步推完十行，再让 UI 开始处理第一行，取消请求到来时还有机会改变响应吗？
+
+新建 `04-service.mts`。这里借用 `fauxAssistantMessage([])` 得到一份空消息，所有内容块、增量和终态都由我们自己写入。
+
+```ts
+import { setImmediate as tick } from "node:timers/promises"
+import {
+  createAssistantMessageEventStream, fauxAssistantMessage,
+  type ToolCall, type TextContent
+} from "@earendil-works/pi-ai"
+
+export function serve(mode: "ok" | "cut" | "lost", signal: AbortSignal) {
+  const stream = createAssistantMessageEventStream()
+  const m = fauxAssistantMessage([])
+  const text: TextContent = { type: "text", text: "" }
+  const call: ToolCall = { type: "toolCall", id: "r1", name: "read", arguments: {} }
+
+  async function produce() {
+    signal.throwIfAborted()
+    stream.push({ type: "start", partial: m })
+    m.content.push(text)
+    stream.push({ type: "text_start", contentIndex: 0, partial: m })
+    for (const delta of ["先查", "版本"]) {
+      await tick(undefined, { signal })
+      text.text += delta
+      stream.push({ type: "text_delta", contentIndex: 0, delta, partial: m })
+    }
+    stream.push({ type: "text_end", contentIndex: 0, content: text.text, partial: m })
+
+    m.content.push(call)
+    stream.push({ type: "toolcall_start", contentIndex: 1, partial: m })
+    let raw = ""
+    for (const delta of ['{"pa', 'th":"package.json"}']) {
+      await tick(undefined, { signal })
+      raw += delta
+      stream.push({ type: "toolcall_delta", contentIndex: 1, delta, partial: m })
+    }
+    call.arguments = JSON.parse(raw)
+    stream.push({ type: "toolcall_end", contentIndex: 1, toolCall: call, partial: m })
+
+    await tick(undefined, { signal })
+    if (mode === "lost") throw Error("连接中断")
+    m.stopReason = mode === "cut" ? "length" : "toolUse"
+    m.usage = { ...m.usage, input: 12, output: 8, reasoning: 2, totalTokens: 20 }
+    stream.push({ type: "done", reason: m.stopReason, message: m })
+  }
+
+  void produce().catch(err => {
+    m.stopReason = signal.aborted ? "aborted" : "error"
+    m.errorMessage = String(err)
+    stream.push({ type: "error", reason: m.stopReason, error: m })
+  }).finally(() => stream.end())
+  return stream
+}
+```
+
+### 第二步，逐段检查生产者
+
+1. **立即返回流。** `serve` 是普通函数，`produce` 是异步函数。调用者可以马上进入读取循环。若改成等待生产完再返回，虽然队列依然保留内容，逐步显示的体验却消失了。
+2. **更新块，再通知。** 第一段 `delta` 为“先查”，第二段为“版本”。读第二个事件的 `delta` 只得到“版本”，而此时 `text.text` 已经是“先查版本”。用完整文本做追加会得到“先查先查版本”。
+3. **保留参数原文。** 第一次循环结束时 `raw` 等于 `{"pa`，此时直接解析会抛错。我们知道固定脚本只发两段，因此可以等到循环结束再解析。真实协议依靠块结束标记确定边界。第 8.1 节的 Faux 还支持部分对象预览。
+4. **先结算，再清理。** 成功路径推送 `done`。异常路径把取消与上游失败分别编码到 `error`。最后调用 `end()` 唤醒剩下的等待者。只调用不带参数的 `end()` 可以结束迭代，却没有给 `result()` 提供最终消息，参看 [end 的实现](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/utils/event-stream.ts#L60-L70)。
+5. **只在收到统计时记账。** 这里的 12 和 8 是模拟服务事先约定的值，无法从汉字数推导出来。断流时我们没有拿到服务统计，记录为未知。真实供应商若随错误返回可用统计，应按其语义保留。
+
+### 第三步，让消费者在同一个位置按下停止键
+
+新建 `04-proof.mts`。先遮住 `expected`，独立填写四个结果。特别留意哪一行会有完整的参数、正常的完成事件，却没有候选调用。
+
+```ts
+import assert from "node:assert/strict"
+import { serve } from "./04-service.mts"
+
+const expected = {
+  ok:     ["done",  "toolUse", 1, 20],
+  cut:    ["done",  "length",  0, 20],
+  lost:   ["error", "error",   0, null],
+  cancel: ["error", "aborted", 0, null]
+}
+for (const mode of ["ok", "cut", "lost", "cancel"] as const) {
+  const ctl = new AbortController()
+  const s = serve(mode === "cancel" ? "ok" : mode, ctl.signal)
+  const blocks = ["", ""]
+  const events: string[] = []
+  let reported: number | null = null
+  for await (const e of s) {
+    events.push(e.type)
+    if (e.type === "text_delta" || e.type === "toolcall_delta")
+      blocks[e.contentIndex] += e.delta
+    if (e.type === "toolcall_end" && mode === "cancel") ctl.abort()
+    if (e.type === "done") reported = e.message.usage.totalTokens
+  }
+  const m = await s.result()
+  assert.deepEqual(blocks, ["先查版本", '{"path":"package.json"}'])
+  assert.equal(events.at(-2), "toolcall_end")
+  const calls = m.content.filter(b => b.type === "toolCall")
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].id, "r1")
+  assert.deepEqual(calls[0].arguments, JSON.parse(blocks[1]))
+  const count = m.stopReason === "toolUse" ? calls.length : 0
+  const row = [events.at(-1), m.stopReason, count, reported]
+  assert.deepEqual(row, expected[mode])
+  console.log(mode, ...row)
+}
+```
+
+运行 `node 04-proof.mts`。最后两列依次是候选调用数和报告的总 Token 数。
+
+```text
+ok done toolUse 1 20
+cut done length 0 20
+lost error error 0 null
+cancel error aborted 0 null
+```
+
+这里用两条断言排除伪成功。倒数第二项必须是 `toolcall_end`，因此最后一行确实发生在生成期间。四次都要检查相同的参数和 ID，排除“因为缺少调用，所以没有执行”的另一种解释。
+
+### 第四步，做一次用量核算
+
+假设这是一次成功的两轮查版本任务。第一轮采用本实验的统计。第二轮服务另报输入 30、输出 6，无缓存。按请求建立账本。
+
+| 请求 | 输入 | 输出 | 其中推理 | 总量 | 计入任务 |
+|---|---:|---:|---:|---:|---:|
+| 请求文件 | 12 | 8 | 2 | 20 | 20 |
+| 根据工具结果回答 | 30 | 6 | 未提供 | 36 | 36 |
+
+合计是 56。若你得到 58，检查是否把 `reasoning` 又加了一次。若得到 112，检查是否分别在 `done` 和 `result()` 各记了一笔。若第一轮断流，第二轮通常根本不会开始，不能把这个成功样本的 56 填到失败任务里。重试需要新的请求标识。
+
+## 实验四：从候选计数走到实际读取
+
+沿用第 02、03 讲的 `types.mts` 和 `tools.mts`。本次不需要把预览文字送回模型，只验证从响应到 `dispatch` 这一小段。将计数器放在 `read` 函数入口，能发现“虽然后来丢弃结果，文件其实已经读过”的错误。
+
+新建 `04-run.mts`，执行 `node 04-run.mts`。
+
+```ts
+import assert from "node:assert/strict"
+import { dispatch, makeTools } from "./tools.mts"
+import { serve } from "./04-service.mts"
+
+for (const mode of ["ok", "cut", "lost", "cancel"] as const) {
+  const tools = makeTools("^6.0.0")
+  const read = tools.get("read")!
+  let reads = 0
+  tools.set("read", async path => { reads++; return read(path) })
+  const ctl = new AbortController()
+  const s = serve(mode === "cancel" ? "ok" : mode, ctl.signal)
+  for await (const e of s) {
+    assert.equal(reads, 0)
+    if (mode === "cancel" && e.type === "toolcall_end") ctl.abort()
+  }
+  const m = await s.result()
+  const calls = m.content.filter(b => b.type === "toolCall")
+  const c = calls[0]
+  if (!ctl.signal.aborted && m.stopReason === "toolUse" && calls.length === 1 &&
+      c.id && c.name === "read" && c.arguments.path === "package.json" &&
+      Object.keys(c.arguments).length === 1) {
+    const result = await dispatch({
+      role: "assistant", id: c.id, name: c.name, path: c.arguments.path
+    }, tools)
+    assert.equal(result.toolCallId, "r1")
+    assert.equal(result.isError, false)
+    assert.equal(JSON.parse(result.text).dependencies.typescript, "^6.0.0")
+  }
+  assert.equal(reads, mode === "ok" ? 1 : 0)
+  console.log(mode, reads)
+}
+```
+
+应当依次看到 `ok 1`、`cut 0`、`lost 0`、`cancel 0`。这里故意只允许一次指定路径的调用，完整的 Schema 校验和多工具调度留到第 07 讲。
+
+**反向验证**　暂时去掉 `m.stopReason === "toolUse"` 这一项，保留其余检查。在 `cut` 组里，参数、工具名、路径和调用数量全都正确，信号也没有取消。此时读取次数会从 0 变成 1，最后的断言就会失败。恢复条件，再把取消移到首个参数片段。此时参数预览只剩 `{"pa`，倒数第二项应改为 `toolcall_delta`，也要把 `JSON.parse` 的比较换成检查占位参数 `{}`。注意，`m.content` 里仍有一个未完成的工具块。仅凭块的数量无法判断是否完成。
+
+至此可以回答开篇的问题。只有正常样本产生了一次匹配 `r1` 的成功结果。若要得到最终自然语言回复，还需要第 03 讲的第二次请求。
 
 ---
 
@@ -2928,18 +3164,49 @@ for (const kind of ["normal", "length", "cancel"] as const) {
 
 # 14. 本讲总结
 
-界面消费的是随时间变化的过程，运行时处理的是带停止原因的完整助手消息。一次模型请求可以产生多种内容块。先按请求和索引整理预览，再以完整消息为准，最后由运行时判断能否处理工具调用。结果与事件共享一次请求，额外调用一次模型入口才会多出一条请求。
+第 03 讲沿着两次请求追踪 `r1`。这一讲把第一次请求放慢，看到同一个文件名怎样从字符变成一次可以核验的读取。
 
-提交两份证据。一份是路由测试，证明同名模型能命中正确服务。另一份是成功与失败两条事件轨迹，标出第一个可见文本、完整调用块、响应终态、调用 ID 和请求次数。用一句话解释为什么 `toolUse` 结束的响应仍然没有读取文件。
+**第一，一条请求可以同时提供过程和结果。**
 
-自查时再画两组边界。第一组是块结束、模型响应结束、工具执行结束。第二组是结果 Promise 就绪、事件遍历完成、界面绘制完成。能为每个边界给出一个独立观测点，才说明你的界面可以可靠处理慢网络和取消。
+遍历 `streamSimple` 返回的流，再取它的 `result()`，就能同时得到预览和最终消息。
+
+**第二，队列让生产者和消费者按各自的速度工作。**
+
+生产者先到就存事件，消费者先到就存等待者。已经入队的事件仍要按顺序取完。
+
+**第三，预览按内容块拼接，结果按调用 ID 关联。**
+
+索引 1 让我们把参数和文字分开，编号 `r1` 让下一轮能认出对应的工具结果。
+
+**第四，完整的参数仍需等待响应终态。**
+
+四个样本都拼出了同一路径。只有正常样本通过后续检查，真正读取了一次文件。
+
+**第五，用量按请求核对。**
+
+两段文本可以拆成更多增量。最终报告的 20 个 Token 只记一次，断流缺报则保留未知。
 
 ---
 
 # 15. 下一讲预告
 
-现在我们已经能判断单条模型流结束。可是用户看见助手显示出最后一个字时，界面为什么仍不能立即发第二个问题？下一讲会把实验接入 `Agent`，在监听器内外各读一次 `isStreaming`，用两个不同的布尔值找到真正空闲的时刻。
+## 第 05 讲：Agent 对象与状态管理
+
+当 `read` 已经返回，下一轮模型请求还没开始，谁记得这次运行仍在继续？下一讲把观察点从一条流移到管理整个任务的 `Agent`。
+
+```text
+prompt → 消息更新 → 工具执行 → 下一轮响应 → Agent 空闲
+```
+
+| 学习内容 | 需要解决的问题 |
+|---|---|
+| Agent 与 AgentState | 配置、历史和临时状态各由谁保存？ |
+| AgentMessage | 界面里的消息都要发给模型吗？ |
+| 事件订阅 | 在哪个时刻读取状态才能看到变化？ |
+| prompt、continue、abort | 怎样开始、接续和停止一次运行？ |
+
+我们将实现一个实时状态观察器，比较事件回调里和运行完成后的快照，判断什么时候可以接收下一个问题。
 
 ---
 
-[上一节 · 第 02 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/01-architecture.md#lesson-02) · [总览](README.md) · [下一节 · 第 05 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/03-runtime.md#lesson-05)
+[上一讲 · 第 03 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/02-models.md#lesson-03) · [课程总览](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/README.md) · [下一讲 · 第 05 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/03-runtime.md#lesson-05)
