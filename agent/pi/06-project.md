@@ -11,7 +11,7 @@
 > **课程名称**：《Pi Agent 框架深度解析：从极简内核到可扩展 Agent》  
 > **课程阶段**：第六阶段 · 终端交互与综合实践  
 > **源码版本**：[Pi v1.12.0](https://github.com/earendil-works/pi/tree/v1.12.0)  
-> **预计学习时间**：120 分钟  
+> **预计学习时间**：180 分钟<br>
 > **难度等级**：★★★★☆
 
 ---
@@ -49,6 +49,7 @@
 | 30 | 读源码 | 输入与输出两条路径 |
 | 35 | 组件实验 | 窄屏断言 |
 | 25 | 键盘实验 | 取消前后记录 |
+| 60 | 把 Agent 事件接到 Markdown 组件 | 工具进度与取消轨迹 |
 | 15 | 回归检查 | 解释迟到更新 |
 
 ---
@@ -143,6 +144,30 @@ const raw = "\x1b[31m工具\x1b[0m"
 ## 2.2 谁负责折行？
 
 组件知道哪些部分可以省略。文件名可能更需要尾部，状态提示通常要保留开头，代码块可能要允许横向查看。屏幕管理器只拿到组件排好的行。若先把全屏拼成一段文本再统一截断，就很难保留这些区别。第 6 节选择了最简单的单行省略策略。
+
+---
+
+## 2.3 用三条指令在纸上重画一行
+
+假设终端只有两行内容，光标位于第二行末尾。第一行是“运行中”，第二行是“正在读取 package.json”。新帧保留第一行，第二行变成“完成”。如果只是写入两个字，旧行末尾会发生什么？
+
+```text
+写入前          正在读取 package.json▏
+回到行首        ▏正在读取 package.json
+只覆盖两个字    完成▏读取 package.json
+```
+
+旧文字仍在。按以下顺序试一次。这里用 `ESC` 表示字节 0x1b，假设没有自动折行。
+
+| 序列 | 作用 | 为什么需要它 |
+|---|---|---|
+| `\r` | 光标移动到本行开头 | 定位到要替换的起点 |
+| `ESC[2K` | 清空当前行 | 删除比新内容长的旧尾部 |
+| `完成` | 写入新内容 | 光标停在新文字末尾 |
+
+再加一项变化。第一行也要改成“已结束”。若光标仍在第二行，需要先向上移动一行，例如 `ESC[1A`。真实屏幕管理器还要考虑终端滚动、光标位置和图片区域。这正是组件只返回行数组，由统一渲染器负责终端指令的原因。
+
+**观察练习**　如果保留文字不变，只在样式里加上粗体，屏幕需要更新吗？可见宽度不变，但前后行的原始字符串已经不同。第 8.4 节用的比较依据能识别这种变化。
 
 ---
 
@@ -311,7 +336,7 @@ test("完整消息校正预览，窄屏不破坏原始内容", () => {
 | 7 屏幕比较 | 两组行数组 | 计算需要更新的范围 | 找到第一处差异 |
 | 8 结束 | 不再有任务 | 停止 UI，恢复输入模式 | 退出后输入字符验证回显 |
 
-这张表把完整消息和交互终端放在一条概念路径上。下面的组件实验注入 final，交互实验用定时器发送增量和状态，第 16 讲才把流式模型与最终消息接在一起。
+这张表把完整消息和交互终端放在一条概念路径上。第一个实验手工注入 final，第二个用定时器产生增量。第三个将组件接到 Pi 的真实 Agent 事件，最后再用一组固定输入单独检验 Markdown。
 
 ---
 
@@ -475,6 +500,36 @@ if (process.stdin.setRawMode) {
 
 ---
 
+## 8.6 阅读点六：同一段 Markdown 为什么有时要重新排版？
+
+打开 [Markdown.setText 与 render](https://github.com/earendil-works/pi/blob/v1.12.0/packages/tui/src/components/markdown.ts#L448-L474)。沿一次文本变化和一次窗口变化各走一遍。以下节选保留两条关键判断。
+
+```ts
+setText(text: string): void {
+    this.text = text;
+    this.clearRenderCache();
+}
+```
+
+```ts
+if (this.cachedLines && this.cachedText === this.text && this.cachedWidth === width) {
+    return this.cachedLines;
+}
+```
+
+| 输入变化 | 旧缓存能否直接使用 | 对照源码 |
+|---|---|---|
+| 从 `**声明` 增长到 `**声明版本**` | 不能 | setText 清除已排版行 |
+| 文字相同，宽度从 32 变到 10 | 不能 | 宽度不匹配 |
+| 同一组件又绘制一次，无新内容、未失效且宽度不变 | 可以 | 三项判断全部成立 |
+| 修改主题后调用 invalidate | 不能 | 已有的样式与块缓存被清理 |
+
+这里有两种不同的复用。Markdown 缓存的是组件排版结果。第 8.4 节的主屏比较面对的是新旧整帧，决定哪些行需要发给终端。即使组件重新排版，屏幕上的某些行仍可能完全没变。
+
+**继续追问**　实验三为了便于跟踪，每次事件都调用 `setText`。即使只改了工具状态，文字缓存也会失效。请先用前面的三项判断预测减少 `setText` 次数会节约哪一部分工作，再动手优化。
+
+---
+
 # 9. 动手实验 · 把组件接到真实终端
 
 ## 实验一：找出最后一帧看不见的错误
@@ -583,6 +638,206 @@ try {
 | 终端宽度 | 在显示期间缩窄窗口，再恢复 | 仍返回两行，窄屏出现省略号，恢复宽屏后可见完整内容 |
 
 若没法看清窄窗口变化，运行组件测试验证 `visibleWidth`，再临时用 `ui.requestRender(true)` 对照强制绘制。这个命令能帮助定位显示缓存问题；如果任务本身未取消，强制绘制也无法修复迟到结果。
+
+---
+
+## 实验三：用真实的工具进度驱动 Markdown 面板
+
+第 14 讲中的查询可能要等一段时间。一个“运行中”标签无法区分正在查证据、正在组织答复和任务已经失败。我们先让一个内存工具产生两次可控的进度，再把同样的接线方式用于更慢的评审服务。
+
+在 `final-lab` 目录补齐运行时依赖。演示通过本地 Faux 模型调用真实 Agent，无需密钥。
+
+```bash
+npm install --ignore-scripts --save-exact @earendil-works/pi-ai@1.12.0 @earendil-works/pi-agent-core@1.12.0 @earendil-works/pi-schema@1.12.0
+```
+
+### 第一步，给三种状态各找一个位置
+
+| 状态 | 保存位置 | 什么时候可以覆盖 |
+|---|---|---|
+| 本次运行是否结束 | `status` | 请求取消时只能先显示请求状态，空闲后再结算 |
+| 工具执行到了哪一步 | `tools.get("r1")` | 同一调用的下一条进度或终态 |
+| 当前助手消息正文 | `raw` | 新助手消息清空，文本增量追加，最终消息校正 |
+
+新建 `live-panel.mts`。保留第 6 节的 `panel.mts` 给毕业项目使用。这份新组件接收 `AgentEvent`。主题函数大多原样返回，只对标题和粗体添加样式，便于检查。
+
+```ts
+import { Markdown, truncateToWidth, type Component } from "@earendil-works/pi-tui"
+import type { AgentEvent } from "@earendil-works/pi-agent-core"
+
+const plain = (s: string) => s
+const bold = (s: string) => "\x1b[1m" + s + "\x1b[22m"
+const theme = {
+  heading: bold, bold, code: plain, codeBlock: plain, codeBlockBorder: plain,
+  link: plain, linkUrl: plain, quote: plain, quoteBorder: plain, hr: plain,
+  listBullet: plain, italic: plain, strikethrough: plain, underline: plain
+}
+
+export class LivePanel implements Component {
+  status = "运行中"
+  tools = new Map<string, string>()
+  raw = ""
+  md = new Markdown("", 0, 0, theme)
+  accept(e: AgentEvent) {
+    if (e.type === "tool_execution_start") this.tools.set(e.toolCallId, "准备读取")
+    if (e.type === "tool_execution_update")
+      this.tools.set(e.toolCallId, e.partialResult.details.step)
+    if (e.type === "tool_execution_end")
+      this.tools.set(e.toolCallId, e.isError ? "未成功" : "已读取")
+    if (e.type === "message_start" && e.message.role === "assistant") this.raw = ""
+    if (e.type === "message_update" && e.assistantMessageEvent.type === "text_delta")
+      this.raw += e.assistantMessageEvent.delta
+    if (e.type === "message_end" && e.message.role === "assistant") {
+      this.raw = e.message.stopReason === "stop"
+        ? e.message.content.map(b => b.type === "text" ? b.text : "").join("") : ""
+    }
+    this.md.setText(this.raw)
+  }
+  invalidate() { this.md.invalidate() }
+  render(width: number) {
+    const rows = [this.status, ...Array.from(this.tools, ([id, v]) => id + " " + v)]
+    return [...rows.map(s => truncateToWidth(s, width, "…")), ...this.md.render(width)]
+  }
+}
+```
+
+顺着 `r1` 跟一遍。第一个助手消息提出调用，结束时没有要提交的最终回答。工具状态从准备、读取、核对走到已读取。第二条助手消息开始时，清空的是文字区，刚才的工具行还留在屏幕上。
+
+两个约束要明确。第一，`partialResult.details.step` 是下方工具定义的进度格式，换工具前要核对类型。第二，这个样例只展示当前回复，只有 `stop` 时保留最终文字。它不会保存多轮 Markdown 历史，也没有处理任意不可信终端控制字节。测试输入和主题均由本地代码提供。
+
+### 第二步，接入 Agent 与快捷键
+
+新建 `live.mts`。先读工具的 `execute`，再看如何把 `agent.subscribe` 连到组件，最后才读取消路径。
+
+```ts
+import { setTimeout as pause } from "node:timers/promises"
+import { Agent } from "@earendil-works/pi-agent-core"
+import { createModels, fauxProvider, fauxToolCall,
+  fauxAssistantMessage as reply } from "@earendil-works/pi-ai"
+import { obj, str } from "@earendil-works/pi-schema"
+import { ProcessTerminal, TuiMainScreen, matchesKey } from "@earendil-works/pi-tui"
+import { LivePanel } from "./live-panel.mts"
+
+if (!process.stdin.isTTY || !process.stdout.isTTY) throw Error("需要交互终端")
+const f = fauxProvider({ tokensPerSecond: 10, tokenSize: { min: 2, max: 2 } })
+const models = createModels()
+models.setProvider(f.provider)
+f.setResponses([
+  reply(fauxToolCall("read", { path: "package.json" }, { id: "r1" }),
+    { stopReason: "toolUse" }),
+  ctx => {
+    const r = ctx.messages.at(-1)
+    if (r?.role !== "toolResult" || r.toolCallId !== "r1" || r.isError ||
+        r.content[0]?.type !== "text") throw Error("未取得版本")
+    return reply("**声明版本** 是 `" + r.content[0].text + "`")
+  }
+])
+const agent = new Agent({
+  streamFn: (m, c, o) => models.streamSimple(m, c, o),
+  initialState: { model: f.getModel(), tools: [{
+    name: "read", label: "读取", description: "查样本版本",
+    parameters: obj({ path: str() }),
+    async execute(_id, args, signal, update) {
+      if (args.path !== "package.json") throw Error("未知样本")
+      for (const step of ["读取中 1/2", "核对中 2/2"]) {
+        update?.({ content: [], details: { step } })
+        await pause(800, undefined, { signal })
+      }
+      return { content: [{ type: "text", text: "^6.0.0" }], details: { step: "就绪" } }
+    }
+  }] }
+})
+
+const ui = new TuiMainScreen(new ProcessTerminal())
+const panel = new LivePanel()
+ui.addChild(panel)
+const off = agent.subscribe(e => { panel.accept(e); ui.requestRender() })
+let cancelling = false
+ui.addInputListener(data => {
+  if (matchesKey(data, "ctrl+c")) {
+    if (agent.state.isStreaming && !cancelling) {
+      cancelling = true
+      panel.status = "已请求取消"
+      agent.abort()
+      ui.requestRender()
+    }
+    return { consume: true }
+  }
+})
+ui.start()
+try {
+  await agent.prompt("查版本")
+  await agent.waitForIdle()
+  const last = agent.state.messages.at(-1)
+  const success = last?.role === "assistant" && last.stopReason === "stop"
+  panel.status = success ? "完成" : cancelling ? "已取消" : "未完成"
+} finally {
+  off()
+  ui.requestRender()
+  await pause(120)
+  ui.stop()
+}
+```
+
+运行 `node live.mts`。第一次不要按键。最终看到的三行内容如下，真正的粗体效果由终端决定。
+
+```text
+完成
+r1 已读取
+声明版本 是 ^6.0.0
+```
+
+将视线移回第 04 讲的增量。上面设置的 `tokenSize` 控制模拟器的切片方式，帮助我们观察中间帧。它不表示实际服务会按相同的 Token 边界发送数据。在这个固定版本里，首片恰好是完整的 `**声明版本**`，可以直接显示粗体。第二片末尾的版本号还没有闭合反引号，下一片补齐后才按行内代码显示。若渲染调度合并了更新，中间帧也可能不可见。组件必须保留原始字符串。
+
+### 第三步，取消发生在哪个阶段？
+
+第二次在出现“读取中 1/2”时按 Ctrl+C。按键回调向 Agent 提出取消。工具的 `pause` 正在等待同一任务的信号，收到取消会结束等待。内核处理收尾，组件再确定最后状态。这个例子中取消意图和未成功的助手终态一起决定显示“已取消”，生产代码还应区分取消与同时发生的独立工具故障。
+
+| 观察点 | 放行 | 在读取等待中取消 |
+|---|---|---|
+| 首次工具进度 | 读取中 1/2 | 读取中 1/2 |
+| 第二次进度 | 核对中 2/2 | 在第一段等待取消时看不到 |
+| 工具收尾 | r1 已读取 | r1 未成功 |
+| 最终回答 | 带粗体的声明版本 | 不出现成功回答 |
+| 终端退出 | 恢复输入模式 | 同样恢复输入模式 |
+
+若在文字生成期间才取消，工具很可能已经是“已读取”。这时应保留已经完成的事实。界面可以清空未完成答案，不能把过去的一次成功读取也改成未发生。任务忙碌时的多次按键只提交一次取消请求。
+
+### 第四步，给显示逻辑一个不用交互终端的回归测试
+
+新建 `live-test.mts` 并运行 `node live-test.mts`。本测试主动构造界面事件，不需要计时。每次追加后都调用 `render`，避免只测到语法已经闭合的最后一帧。
+
+```ts
+import assert from "node:assert/strict"
+import { visibleWidth } from "@earendil-works/pi-tui"
+import { fauxAssistantMessage } from "@earendil-works/pi-ai"
+import { LivePanel } from "./live-panel.mts"
+
+const panel = new LivePanel()
+for (const delta of ["**声明", "版本**", " 是 ^6.0.0"]) {
+  const partial = fauxAssistantMessage(panel.raw + delta)
+  panel.accept({ type: "message_update", message: partial,
+    assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta, partial } })
+  const rows = panel.render(32)
+  assert.ok(rows.length >= 2)
+}
+assert.equal(panel.raw, "**声明版本** 是 ^6.0.0")
+const wide = panel.render(32)
+assert.ok(wide.some(line => line.includes("\x1b[1m声明版本\x1b[22m")))
+const narrow = panel.render(10)
+assert.ok(narrow.length > wide.length)
+assert.ok(narrow.every(line => visibleWidth(line) <= 10))
+assert.deepEqual(panel.render(32), wide)
+panel.accept({ type: "message_end", message: fauxAssistantMessage("已核实") })
+assert.equal(panel.raw, "已核实")
+console.log("预览、折行、恢复、校正通过")
+```
+
+预期得到“预览、折行、恢复、校正通过”。现在把 `this.raw +=` 改成 `this.raw =` 再跑。原始字符串断言最先暴露问题。恢复后把主题里粗体函数换成 `plain`，此时原文依然正确，样式断言却会失败。两次错误分别说明应该检查事件处理还是排版。
+
+### 第五步，迁回上一讲的评审流程
+
+把工具行的键换成父会话分配给 `review_target` 的调用 ID。若子任务要展示“正在查询生产平台”，扩展需要显式向父工具报告进度。不要期待父面板自动收到另一个 Agent 的内部事件。查询完成并返回 `unknown` 时，工具状态可以是“查询完成”，正文必须说明“生产环境证据不足”。这两行一起显示，用户才能决定下一步。
 
 ---
 
@@ -721,17 +976,54 @@ r2 已完成
 
 # 14. 本讲总结
 
-事件的顺序决定状态，列宽决定布局，前后两帧决定需要更新的区域。按键进入控制器后，还要让正在等待的工作收到取消信号。把这几步分别记录，才能区分“显示旧了”和“任务还在运行”。
+上一讲把部署评审分给不同执行者。本讲用一条读取请求练习怎样把进度、回答和最终状态准确地呈现给用户。
 
-交付一张“事件 → 状态 → 帧”记录表和两次测试记录。第一次改变列宽，第二次在任务中按取消。若只能提交一份截图，补上一条能证明终端随任务正确退出的日志。下一讲将把同样的观测点用于真正驱动的教学运行时。
+**第一，事件先改变状态，组件再把状态排成行。**
+
+工具用调用 ID 更新进度，文字保留原始 Markdown。两者各自更新。
+
+**第二，终端用可见列宽安排内容。**
+
+汉字、样式指令与普通字符占用的列数不同。缩窄窗口时只改变布局。
+
+**第三，合并绘制仍要接收全部增量。**
+
+多次请求可以共用一帧，界面显示时按累积正文重新解析 Markdown。
+
+**第四，比较帧时还要处理消失的行。**
+
+新画面比旧画面短时，末尾多出的旧行也需要清理。
+
+**第五，按下取消只是开始。**
+
+把信号交给实际工作，等待收尾，再确认最后一帧和终端输入模式。
 
 ---
 
 # 15. 下一讲预告
 
-保留 `panel.mts`。接下来我们会移除定时器模拟的成功路径，让同一面板接收来自模型流、权限判断和工具执行的真实程序事件。第一个测试会故意把文件版本改成一个范围。
+## 第 16 讲：毕业项目——从零实现 Mini Pi
 
-[进入第 16 讲 ↓](#lesson-16)
+现在面板能显示“已读取”。如果用户第二天重新启动程序，再问“跟上次相比变了吗”，我们能拿出两次读取的证据吗？
+
+```text
+恢复会话 → 选择上下文 → 检查策略 → 读取新证据 → 流式回答 → 保存记录
+```
+
+| 学习内容 | 需要解决的问题 |
+|---|---|
+| 流与运行时 | 如何阻止断流后派发工具？ |
+| 工具与插件 | 怎样证明拒绝操作时后端一次都没进入？ |
+| 压缩与恢复 | 重启后的模型看到了哪些旧信息和新证据？ |
+| 项目验收 | 如何让同伴重复验证成功、失败和取消？ |
+
+保留 `panel.mts`。我们会在第 02 讲的消息与工具之上实现一个可以重新启动、继续提问的 Mini Pi。
+
+---
+
+[上一讲 · 第 14 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/05-extensions.md#lesson-14) · [课程总览](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/README.md) · [下一讲 · 第 16 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/06-project.md#lesson-16)
+
+---
 
 <a id="lesson-16"></a>
 
@@ -740,12 +1032,14 @@ r2 已完成
 > **课程名称**：《Pi Agent 框架深度解析：从极简内核到可扩展 Agent》  
 > **课程阶段**：第六阶段 · 终端交互与综合实践  
 > **源码版本**：[Pi v1.12.0](https://github.com/earendil-works/pi/tree/v1.12.0)  
-> **预计学习时间**：120 分钟  
+> **预计学习时间**：约 5 小时，建议分三次完成<br>
 > **难度等级**：★★★★★
 
 ---
 
 ## 0. 本讲导读
+
+第 15 讲的面板已经能显示读取进度和最终答复。关掉它以后，上一条回答还剩下哪些证据？
 
 今天请同伴扮演验收人。他可以更改文件、拒绝读取、打断流，也可以重新打开昨天的报告。你只能用程序记录解释每次输出。
 
@@ -762,6 +1056,8 @@ r2 已完成
 - 用户取消时，已经显示的半句话怎么办？
 - 打开昨天的报告，为什么不应该自动访问今天的文件？
 
+再加一个跨天的要求。昨天查到的是 `5.8.3`，今天同事更新了依赖，你要在一个新进程里回答“跟上次相比变了吗”。只保存昨天的答案和每次都从头查询各会漏掉一半信息。
+
 这六个问题将决定哪些值要存进报告、哪些事件只用于临时显示、哪些地方必须在执行前停下来。
 
 ### 0.1 学习目标
@@ -775,6 +1071,9 @@ r2 已完成
 - [ ] 指出报告能证明的事实，识别仅有调用配对仍无法发现的错误。
 - [ ] 给出从原型替换为 Pi 模块的顺序和可重复运行的验收命令。
 
+- [ ] 在同一个运行时中装配检查插件、受限工具和会话管理，按预算构建下一次输入。
+- [ ] 让一个新进程续问并保存新记录，解释先前被拒绝的读取为何不能覆盖最后一次成功证据。
+
 ### 0.2 本讲学习路线
 
 | 分钟 | 任务 | 检查成果 |
@@ -783,6 +1082,9 @@ r2 已完成
 | 40 | 编写运行时 | 成功和拒绝路径 |
 | 25 | 生成报告 | 快照与展示 |
 | 25 | 注入故障 | 计数和断言 |
+| 60 | 接入新工具与插件 | 受控工具范围、审批矩阵 |
+| 60 | 实现会话恢复和请求压缩 | 完整日志与下一轮输入 |
+| 60 | 在独立进程运行验收与故障实验 | 续写记录、不可回滚的反例 |
 | 15 | 复盘 | 模块替换计划 |
 
 ---
@@ -793,13 +1095,15 @@ r2 已完成
 
 先用离线模型和虚拟文件验证运行机制。把同一个样例的声明从 `5.8.3` 改为 `^6.0.0`，输出应当跟着变。断开结果回填必须导致失败。能通过这两个反例，才有理由换接真实模型。
 
-本讲先从零装配一条可运行的教学路径。只实现只读任务、串行单工具、文本增量、可替换策略、有限轮次、摘要与已完成运行的快照。**没有模仿完整 Pi 协议**。真正的模型适配、并行调度和树形会话已在第 03–12 讲单独验证，在本讲最后给出替换顺序。用以下模块划分职责，避免每次扩展都修改同一个循环。
+先交付一条最短的只读流程，跑通第 7 节的五个运行时测试。第二次迭代在第 9 节，用同一个循环接上磁盘历史、受限编辑、固定 Bash 查询、扩展和上下文压缩。两次都要完成。第一个版本便于逐行理解，第二个版本接受跨进程验收。
+
+保留三个教学限制。一次模型响应只产生一个最终动作。两份教学脚本 `scripted` 和 `respond` 都为一次提问安排至多一次工具调用。循环 `inspect` 本身允许多轮使用不同 ID 发起新调用，受轮次上限约束。历史是一条有序记录，分支问题回看第 12 讲。因而每次运行都能手工核对用户输入、调用、结果、答复四项。
 
 | 模块 | 依赖什么 | 谁来测试 |
 | --- | --- | --- |
 | `ai` | 请求历史、取消信号 | 两个版本、无效输入、错误 ID |
 | `agent` | 决策流、派发函数、观察者 | 步数、取消、未完成消息 |
-| `tools` | 预先登记的虚拟文件 | 路径、真实执行次数 |
+| `tools` | 内存样本和临时项目中的固定文件 | 路径、真实执行次数 |
 | `extensions` | 调用前的允许策略 | 拒绝后工具执行次数应为 0 |
 | `session` | 完整记录与当前请求视图 | 压缩前后证据、恢复不重放 |
 | `tui` | 教学事件 | 最终帧与取消状态 |
@@ -810,11 +1114,11 @@ r2 已完成
 | --- | --- | --- |
 | 证明模型使用了工具结果 | 两份不同输入生成不同结论，且后续请求携带对应 ID | 换成 Faux Provider 做同一验证 |
 | 证明拒绝可执行 | 使用拒绝策略，实际工具计数为 0，回答指出原因 | 用 Pi 扩展注册可审计的调用前策略 |
-| 证明会话恢复不会重放 | 读取已完成报告，工具计数保持不变 | 换成树形记录并恢复活动分支 |
+| 证明会话恢复不会重放 | 打开旧报告零执行，新进程续问只读一次 | 换成树形记录并恢复活动分支 |
 | 证明 UI 与运行一致 | 断流后无最终答案，取消后无迟到成功 | 接第 15 讲真实终端与 Ctrl+C |
-| 解释上下文压缩 | 展示完整记录与摘要各保留什么 | 增加跨多轮预算、保留最近条件 |
+| 解释上下文压缩 | 断言预算改变后模型请求内容和字节数发生变化 | 替换为模型专用 Token 计数器 |
 
-下图画的是最终示例的依赖。终端组件接收教学事件，不读取模型历史。报告只读最终日志，不回调工具。
+下图画的是第一版的依赖。终端组件接收教学事件，不读取模型历史。报告只读最终日志，不回调工具。
 
 ```mermaid
 flowchart TD
@@ -845,13 +1149,13 @@ final-lab/
 └── edge-cases.mts             在派发前故意制造失败
 ```
 
-从第 03、04 讲带走的约定是区分增量与完整决定。从第 05–08 讲带走的是消息归属、轮次和取消边界。第 09–12 讲要求我们解释历史和下一次输入的差异。第 13–14 讲要求执行前能给出明确的许可决定。这些约定在本项目里都能找到对应的测试位置，但真实供应商、文件系统写入和跨进程续跑不在基础交付范围内。
+从第 03、04 讲带走的约定是区分增量与完整决定。从第 05–08 讲带走的是消息归属、轮次和取消边界。第 09–12 讲要求我们解释历史和下一次输入的差异。第 13–14 讲要求执行前能给出明确的许可决定。这些约定在本项目里都能找到对应的测试位置，其中第 9 节继续将 `allow` 换成可加载的插件组合，并在临时工作区改变文件、启动新进程。模型一直使用确定性脚本，便于构造错误和复现每一轮输入。
 
 ---
 
 # 2. 定义请求、工具和观测点
 
-在第 15 讲的 `final-lab` 下继续。保留 `panel.mts`，从[第 02 讲](01-architecture.md#lesson-02)复制 `types.mts` 和 `tools.mts`，无需复制原型的其他文件。本讲提供四个主文件，以及独立的 `edge-cases.mts` 故障实验。若要独立完成，先读验收表与测试，遮住示例实现。
+在第 15 讲的 `final-lab` 下继续。保留 `panel.mts` 和第 7 节要运行的 `panel.test.mts`，从[第 02 讲](01-architecture.md#lesson-02)复制 `types.mts` 和 `tools.mts`，无需复制原型的其他文件。第一版提供四个主文件，以及独立的 `edge-cases.mts` 故障实验。若要独立完成，先读验收表与测试，遮住示例实现。
 
 ```mermaid
 sequenceDiagram
@@ -908,6 +1212,7 @@ type Options = {
   allow: (c: Readonly<Call>) => boolean
   observe: (e: Notice) => void
   signal: AbortSignal
+  input?: string
   limit?: number
 }
 
@@ -933,7 +1238,7 @@ export const scripted: Stream = async function* (h, signal) {
 }
 
 export async function inspect(o: Options) {
-  const log: Message[] = [{ role: "user", text: "读取 TypeScript 声明版本" }]
+  const log: Message[] = [{ role: "user", text: o.input ?? "读取 TypeScript 声明版本" }]
   const ids = new Set<string>()
   const status = (value: string) => o.observe({ kind: "status", value })
   try {
@@ -957,7 +1262,8 @@ export async function inspect(o: Options) {
       if (ids.has(action.id)) throw Error("重复调用")
       ids.add(action.id)
       const allowed = o.allow(Object.freeze(action))
-      status(allowed ? "正在读取" : "读取被拒绝")
+      const label = action.name === "read" ? "读取" : action.name
+      status(allowed ? "正在" + label : label + "被拒绝")
       o.signal.throwIfAborted()
       const result: Result = allowed
         ? await dispatch(action, o.tools)
@@ -1066,7 +1372,7 @@ sequenceDiagram
 
 # 5. 保留完整历史，生成只读报告
 
-保存为 `report.mts`。这里使用两种视图。完整记录可供审计，摘要用于快速查看上次运行记录，需要再次提问时还要决定哪些信息需要更新。只有一条任务时，摘要未必更短。真正的压缩要比较 token 数量和信息损失。
+保存为 `report.mts`。这里使用两种视图。完整记录可供审计，摘要用于快速查看上次运行记录，需要再次提问时还要决定哪些信息需要更新。只有一条任务时，摘要未必更短。本节的 `summarize` 只给人看报告，不会进入模型请求。第 9 节会用 `previous` 从最近一次成功读取提取证据，再由 `prepare` 按字节预算选择完整历史或这份专供续问的摘要。线上模型还应核对实际 Token 与损失的信息。
 
 ```ts
 import { mkdtemp, readFile, writeFile } from "node:fs/promises"
@@ -1326,7 +1632,7 @@ if (config.beforeToolCall) {
 
 源码：[`agent/src/agent-loop.ts` 第 933–947 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L933-L947)
 
-从返回值里找出三个值：关联标识、工具名和错误状态。试着把它们对应到教学类型 `Result`。
+从返回值里找出关联标识、工具名和错误状态。教学类型 `Result` 保存了其中哪两项？
 
 ```typescript
 function createToolResultMessage(finalized: FinalizedToolCallOutcome): ToolResultMessage {
@@ -1348,7 +1654,7 @@ function createToolResultMessage(finalized: FinalizedToolCallOutcome): ToolResul
 
 `toolCallId` 从原始调用取得，`isError` 来自最终处理后的状态。Pi 还携带内容块、详情、可选的耗时和时间戳。即使内容缺失也会规范化成数组。一个空数组不能单独证明成功或失败。
 
-教学版只处理文本和单个调用。若要接入图片或多工具，先按调用 ID 建索引，再按内容类型决定怎样展示。把最后一条工具消息永远当成目标结果，会在并行任务里引用别的文件。
+教学版 `Result` 保存了 `toolCallId` 与 `isError`。要查工具名，在本次运行里用 `Result.toolCallId` 找到 `Call.id` 相同的请求，再取 `Call.name`。例如结果中的 `r1` 对应前一条调用里的 `read`。若要接入图片或多工具，先按调用 ID 建索引，再按内容类型决定怎样展示。把最后一条工具消息永远当成目标结果，会在并行任务里引用别的文件。
 
 
 ---
@@ -1512,6 +1818,485 @@ console.log("派发前取消和终项后断流均未执行工具")
 
 ---
 
+## 实验三：把一次查询变成可以续问的 Mini Pi
+
+**本实验是毕业验收的第二部分。** 先保留第一版所有文件。以下新文件均相对于 `final-lab`。我们用 Node.js 22.19+ 和带有 `/bin/bash` 的 Linux 或 macOS 练习。Windows 可以在 WSL 中运行。安装依赖之后，整个项目可以离线执行。
+
+### 任务一，给每一层划出可测试的边界
+
+```text
+final-lab/
+├── types.mts                 消息、调用、结果与工具签名
+├── engine.mts                第 2 节的异步流和运行循环
+├── tools.mts                 第 02 讲的 dispatch
+├── panel.mts                 第 15 讲的组件
+├── report.mts                单次报告
+├── ai/provider.mts           脚本决策、流式回答
+├── agent/agent.mts           运行状态和任务装配
+├── tools/project.mts         read、edit、bash
+├── session/history.mts       读取与追加完成记录
+├── session/compaction.mts    给下一轮构造有预算的视图
+├── extensions/runner.mts     装入工厂、依次调用检查器
+├── tests/restart.mts         第二个进程和故障验证
+└── mini.mts                  三次提问的演示入口
+```
+
+大纲中的模型、流、事件和状态在这个小项目中有些合在同一个文件里。可以按职责查找。模型的产出项在 `engine.mts` 的 `Part`，模型实现是 `respond`。单次运行的日志和已用 ID 在 `inspect` 内部，跨次运行的记录由 `session` 保存。组件消费 `Notice`。写第二版时不需要复制另一份循环。
+
+先用下面这张图定义一次续问。注意循环每次回到模型前，都要重新计算输入大小。
+
+```mermaid
+sequenceDiagram
+    participant S as 本地会话
+    participant A as ask 与 inspect
+    participant M as 脚本模型
+    participant P as 插件
+    participant T as 项目工具
+    S-->>A: 第 1 次读取成功，第 2 次被拒
+    A->>M: 历史摘要与本次问题
+    M-->>A: r1 请求重新读取
+    A->>P: 记录尝试并检查授权
+    P-->>A: 可以读取清单
+    A->>T: read package.json
+    T-->>A: 当前文件内容
+    A->>M: 重新计算预算，保留本轮调用和结果
+    M-->>A: 逐段比较两次结果
+    A->>S: 追加第 3 次完整记录
+```
+
+### 任务二，把历史和当前输入拆开
+
+先新建 `session/history.mts`。同一会话采用一个 JSONL 文件。每行是一整个已完成任务，`seq` 从 1 递增。与 Pi 的树形记录相比，我们主动简化成单分支、单写者，且只读取自己在临时目录生成的受信文件。
+
+```ts
+import { appendFile, readFile } from "node:fs/promises"
+import type { Message } from "../types.mts"
+
+export type Entry = { seq: number; log: Message[] }
+
+export async function load(file: string): Promise<Entry[]> {
+  let data: string
+  try { data = await readFile(file, "utf8") }
+  catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return []
+    throw err
+  }
+  if (data && !data.endsWith("\n")) throw Error("历史尾行不完整")
+  return data.trimEnd().split("\n").filter(Boolean).map((line, i) => {
+    const row: Entry = JSON.parse(line)
+    if (row.seq !== i + 1 || !Array.isArray(row.log)) throw Error("历史顺序异常")
+    return row
+  })
+}
+export function append(file: string, row: Entry) {
+  return appendFile(file, JSON.stringify(row) + "\n", { mode: 0o600 })
+}
+```
+
+第一个问题，为什么只在文件不存在时返回空数组？权限不足和文件损坏都意味着“当前不能可靠读取历史”。如果吞掉异常再从 1 开始，下一行很可能和旧序号冲突。最后一行缺少换行也先停下，不自动重放任务。
+
+第二个问题，三次提问都出现 `r1`，怎么区分？第 2 节的 `ids` 是一次运行内的集合，跨次记录要用本地会话、`seq` 与调用 ID 一起定位。这个序号方案没有锁，不能让两个进程同时计算并追加下一行。本讲的父进程会等子进程退出后才继续写。
+
+### 任务三，决定哪些旧信息可以丢掉
+
+把一次成功、一次拒绝放在纸上，先选择你认为正确的“上次版本”。
+
+| 序号 | 工具 | 结果 | 可以作为上次版本吗 |
+|---|---|---|---|
+| 1 | read | 清单中的 5.8.3 | 可以，但它只说明当时的内容 |
+| 2 | read | 策略拒绝 | 不能，拒绝没有提供新的版本 |
+| 3 | 即将发起的读取 | 还未知 | 必须等新结果 |
+
+如果永远取最后一条，第二条拒绝就会抹掉仍有参考价值的旧证据。如果直接用第一条回答今天的问题，又会把过时数据当成现状。解决方法是给历史值标明来源，并保留当前请求获得的全部证据。
+
+新建 `session/compaction.mts`。
+
+```ts
+import type { Entry } from "./history.mts"
+import type { Message } from "../types.mts"
+
+export function previous(rows: Entry[]) {
+  for (const row of rows.slice().reverse()) {
+    const [, c, r] = row.log
+    if (c?.role === "assistant" && "id" in c && c.name === "read" &&
+        c.path === "package.json" && r?.role === "toolResult" &&
+        r.toolCallId === c.id && !r.isError) {
+      const value = JSON.parse(r.text).dependencies.typescript
+      if (typeof value !== "string") throw Error("历史声明异常")
+      return { seq: row.seq, version: value }
+    }
+  }
+  return null
+}
+
+export type Memory =
+  | { mode: "full"; rows: Entry[] }
+  | { mode: "summary"; count: number; last: ReturnType<typeof previous> }
+export type Request = { memory: Memory; current: readonly Message[] }
+export const bytes = (x: unknown) => Buffer.byteLength(JSON.stringify(x))
+
+export function prepare(rows: Entry[], current: readonly Message[], budget: number): Request {
+  const full: Request = { memory: { mode: "full", rows }, current }
+  if (bytes(full) <= budget) return full
+  const short: Request = {
+    memory: { mode: "summary", count: rows.length, last: previous(rows) }, current
+  }
+  if (bytes(short) > budget) throw Error("本轮证据超过预算")
+  return short
+}
+```
+
+逐段推演 `prepare`。先打包完整历史和本次消息。预算充足时直接使用。否则由 `previous` 从后向前找最后一次成功且 ID 匹配的清单结果，只保留它的序号、声明值和历史条数。再测量一次。如果仍然超限就明确失败，本轮的工具请求和工具结果不能从中间切断。
+
+这里有两项刻意的简化。预算以序列化后的 UTF-8 字节为单位，512 只是让实验稳定触发压缩的阈值。真正的模型有自己的 Token 计算规则。其次，摘要是面向版本比较的确定性提取器。它会丢失平台和编辑细节。换成“上次为什么拒绝升级”时，必须重新设计保留字段，或者从历史按需查证。
+
+### 任务四，加载插件，让授权只属于这一次请求
+
+先回到第 13 讲。审计必须看得见被拒绝的尝试，审批又必须发生在操作之前。教学版把同步的执行前检查做成一个极小的扩展接口。新建 `extensions/runner.mts`。
+
+```ts
+import type { Call } from "../types.mts"
+type Hook = (c: Readonly<Call>) => boolean
+type API = { before: (hook: Hook) => void }
+export type Plugin = (api: API) => void
+
+export function loadPlugins(factories: Plugin[]) {
+  const checks: Hook[] = []
+  for (const factory of factories) factory({ before: hook => checks.push(hook) })
+  return (c: Readonly<Call>) => checks.length > 0 && checks.every(check => check(c))
+}
+export function policy(approved: boolean): Plugin {
+  return api => api.before(c =>
+    (c.name === "read" && c.path === "package.json") ||
+    (approved && c.name === "edit" && c.path === "tsconfig.json") ||
+    (approved && c.name === "bash" && c.path === "platform"))
+}
+export const denyRead: Plugin = api => api.before(c => c.name !== "read")
+export function audit(lines: string[]): Plugin {
+  return api => api.before(c => { lines.push(c.id + "/" + c.name); return true })
+}
+```
+
+先读 `loadPlugins`。它只加载调用方提供的受信工厂。工厂拿到 `before` 把检查函数登记在数组里。遇到调用才执行数组里的函数。空数组拒绝，非空时必须全部同意。不要传入异步回调，Promise 本身是一个真值。交互式审批要把上层接口改为等待决定，并在等待后重新检查取消和基线。
+
+| 工厂顺序 | 尝试读取时发生什么 | 最终派发 |
+|---|---|---|
+| audit、policy | 先记意图，固定读取路径通过 | 一次 |
+| audit、policy、denyRead | 记意图后被最后一项拒绝 | 零次 |
+| denyRead、audit、policy | 第一项就拒绝，后面因短路不执行 | 零次，审计漏掉意图 |
+
+这里的 `audit` 只记录尝试。实际后端次数由 `calls` 单独提供。完整审计还应像第 13 讲一样跟踪决策理由、终态与写入证据。每次调用 `ask` 都重新组装数组，下一次运行不继承上一次的 `approved`。
+
+### 任务五，给三个工具各写一个窄入口
+
+新建 `tools/project.mts`。为了能把判断和结果一一对应，操作对象只有两个固定文件和一个固定平台查询。**只在下文用 `mkdtemp` 新建的受控目录运行**。这些路径检查不提供沙箱，也不处理不可信目录中的符号链接、并发替换或任意命令。
+
+```ts
+import { execFile } from "node:child_process"
+import { promisify } from "node:util"
+import { readFile, writeFile } from "node:fs/promises"
+import { join } from "node:path"
+import type { Tool } from "../types.mts"
+
+export function project(root: string, signal: AbortSignal, calls: string[]) {
+  const tools = new Map<string, Tool>()
+  tools.set("read", async path => {
+    if (path !== "package.json") throw Error("路径无效")
+    signal.throwIfAborted()
+    calls.push("read")
+    return readFile(join(root, path), { encoding: "utf8", signal })
+  })
+  tools.set("edit", async path => {
+    if (path !== "tsconfig.json") throw Error("路径无效")
+    const file = join(root, path)
+    const old = await readFile(file, "utf8")
+    if (old !== '{"compilerOptions":{"target":"ES2020"}}') throw Error("基线已变化")
+    signal.throwIfAborted()
+    calls.push("edit")
+    await writeFile(file, old.replace("ES2020", "ES2022"))
+    return "ES2022"
+  })
+  tools.set("bash", async key => {
+    if (key !== "platform") throw Error("命令无效")
+    signal.throwIfAborted()
+    calls.push("bash")
+    const { stdout } = await promisify(execFile)("/bin/bash",
+      ["--noprofile", "--norc", "-c", 'printf "%s" "$OSTYPE"'],
+      { cwd: root, signal, env: {}, timeout: 2000, maxBuffer: 1024 })
+    return stdout
+  })
+  return tools
+}
+```
+
+分别把三项放在第 10 讲的边界图旁边。
+
+1. `read` 读取临时项目的真实清单。信号传给文件读取，内容再由模型脚本解析。拒绝时不进这个函数。
+2. `edit` 只支持从完全匹配的 ES2020 样本变到 ES2022。空格或其他字段变化也会让它停止。写入前检查取消，但检查基线和完成写入之间仍有时间窗口。示例中 `calls` 对这项操作计的是进入写入步骤的次数，不能代替读回核验。
+3. `bash` 把请求中的 `platform` 当成固定功能名。脚本是代码中的常量，模型不能拼接命令或参数。关闭配置文件读取，传空环境，限制等待时间和输出量。演示只查询 Bash 自己的 `OSTYPE`，不能据此推断线上平台支持哪个编译目标。
+
+这就是为什么 `approved: true` 只能由测试宿主传入。它模拟一次明确同意，不提供用户身份验证。真实项目需要把确认与目标、差异和版本绑定起来。
+
+### 任务六，证明模型真的使用了恢复的数据
+
+新建 `ai/provider.mts`。模型脚本只接收已经选好的请求和取消信号。它拿不到工作区路径，也没有直接读历史文件的入口。
+
+```ts
+import type { Request } from "../session/compaction.mts"
+import { previous } from "../session/compaction.mts"
+import type { Call, Reply } from "../types.mts"
+
+export const actions = {
+  "查版本": ["read", "package.json"],
+  "比较版本": ["read", "package.json"],
+  "更新目标": ["edit", "tsconfig.json"],
+  "查平台": ["bash", "platform"]
+} as const
+export type Task = keyof typeof actions
+
+export async function* respond(req: Request, signal: AbortSignal):
+    AsyncGenerator<Call | Reply | { delta: string }> {
+  const { current, memory } = req
+  const first = current[0]
+  if (first?.role !== "user" || !Object.hasOwn(actions, first.text)) throw Error("未知任务")
+  const [name, path] = actions[first.text as Task]
+  if (current.length === 1) {
+    yield { role: "assistant", id: "r1", name, path }
+    return
+  }
+  const [, c, r] = current
+  if (c?.role !== "assistant" || !("id" in c) || c.name !== name || c.path !== path ||
+      r?.role !== "toolResult" || c.id !== r.toolCallId) throw Error("证据不匹配")
+  let text = r.isError ? "无法确认：" + r.text : "结果 " + r.text
+  if (!r.isError && name === "read") {
+    const value = JSON.parse(r.text).dependencies.typescript
+    if (typeof value !== "string") throw Error("缺少声明")
+    const old = memory.mode === "full" ? previous(memory.rows) : memory.last
+    text = first.text === "比较版本"
+      ? "上次 " + (old?.version ?? "未知") + "，本次 " + value
+      : "声明版本 " + value
+  }
+  for (const delta of text) {
+    signal.throwIfAborted()
+    yield { delta }
+  }
+  yield { role: "assistant", text }
+}
+```
+
+把 `比较版本` 代入。第一次 `current` 长度为 1，模型交出调用。第二次长度为 3，先检查调用与结果的配对。读取失败时，直接解释为什么不能确认。读取成功时，当前值来自刚刚传回的文件，历史值由 `memory` 的分支提供。最后逐个字符产生增量，流结束前再给出一条完整回答。
+
+现在做两个预测。只把临时文件的版本换成 `~6.1.0`，答案的后半句应当改变。只把摘要里的历史值换掉，前半句才应改变。若两次都改变了同一半，先检查是否把这两个来源混用了。
+
+### 任务七，将输入、插件、工具和界面连到原来的循环
+
+新建 `agent/agent.mts`。对照第 2 节读。多出来的部分都在 `inspect` 外面。只有用户问题通过 `input` 传入，工具名影响状态文字，已有的取消和终项校验继续使用。
+
+```ts
+import { join } from "node:path"
+import { inspect } from "../engine.mts"
+import { respond, type Task } from "../ai/provider.mts"
+import { append, load } from "../session/history.mts"
+import { prepare, type Request } from "../session/compaction.mts"
+import { loadPlugins, audit, policy, type Plugin } from "../extensions/runner.mts"
+import { project } from "../tools/project.mts"
+import { Panel, type Notice } from "../panel.mts"
+
+export async function ask(root: string, task: Task, opts: {
+  approved?: boolean; extra?: Plugin[]; budget?: number; signal?: AbortSignal
+  onNotice?: (e: Notice) => void
+} = {}) {
+  const file = join(root, "history.jsonl")
+  const rows = await load(file)
+  const signal = opts.signal ?? new AbortController().signal
+  const attempts: string[] = [], calls: string[] = [], requests: Request[] = []
+  const panel = new Panel()
+  const allow = loadPlugins([audit(attempts), policy(opts.approved === true), ...(opts.extra ?? [])])
+  const log = await inspect({
+    input: task, signal, allow, tools: project(root, signal, calls),
+    stream(current, abort) {
+      const req = prepare(rows, current, opts.budget ?? 512)
+      requests.push(structuredClone(req))
+      return respond(req, abort)
+    },
+    observe(e) { panel.accept(e); opts.onNotice?.(e) }
+  })
+  signal.throwIfAborted()
+  await append(file, { seq: rows.length + 1, log })
+  return { attempts, calls, requests, answer: panel.answer, log }
+}
+```
+
+**从调用方向读。** 历史在一次 `ask` 开始时读取，运行中的 `current` 每次进入 `stream` 都不同。第一次只有用户问题，第二次多了调用和工具结果。两次都要调用 `prepare`。只在启动时检查预算会漏掉工具带回的大量内容。
+
+**从证据方向读。** `requests` 留下送入模型的副本，`attempts` 记录经过审计钩子的调用，`calls` 记录后端动作，`log` 保存已完成的对话。这些副本只适用于无敏感数据的小样本，生产环境应另外控制保留量和权限。
+
+**再找提交点。** 只有运行完成、信号仍有效且成功追加历史，`ask` 才会返回。面板出现最终回答发生得更早。若磁盘写入失败，界面必须另报保存失败。第一个版本里“本次运行已结束”并不保证持久化成功。
+
+### 任务八，先在同一进程里观察三次调用
+
+新建 `mini.mts`，运行 `node mini.mts`。本次将增量直接写到标准输出，内部 `Panel` 仍接收所有通知。
+
+```ts
+import { mkdtemp, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { ask } from "./agent/agent.mts"
+import { denyRead } from "./extensions/runner.mts"
+
+const root = await mkdtemp(join(tmpdir(), "mini-pi-demo-"))
+async function setVersion(typescript: string) {
+  await writeFile(join(root, "package.json"), JSON.stringify({ dependencies: { typescript } }))
+}
+await setVersion("5.8.3")
+for (const step of ["首次", "拒绝", "续问"] as const) {
+  if (step === "续问") await setVersion("^6.0.0")
+  process.stdout.write(step + "  ")
+  const run = await ask(root, step === "续问" ? "比较版本" : "查版本", {
+    extra: step === "拒绝" ? [denyRead] : [],
+    onNotice(e) { if (e.kind === "delta") process.stdout.write(e.value) }
+  })
+  console.log("  工具", run.calls.length, "  上下文", run.requests.map(q => q.memory.mode))
+}
+console.log("完整历史", join(root, "history.jsonl"))
+```
+
+在固定样本下可以观察到以下输出，最后一行的临时目录每次不同。
+
+```text
+首次  声明版本 5.8.3  工具 1   上下文 [ 'full', 'full' ]
+拒绝  无法确认：策略拒绝  工具 0   上下文 [ 'full', 'full' ]
+续问  上次 5.8.3，本次 ^6.0.0  工具 1   上下文 [ 'summary', 'summary' ]
+```
+
+先不要打开日志。根据这三行预测历史里有几行，哪个序号带 `isError: true`，第三次的历史值该从哪一行取。打开最后输出的文件，依次核对 3 行、第 2 行和第 1 行。被拒绝的请求也有完整的错误结果和答复，所以同样会占一行。
+
+## 实验四：在另一个进程恢复，检查最危险的失败位置
+
+同一进程里第三次续问得到正确比较结果，可能只是哪个全局变量还记得旧版本。要排除这种解释，父进程把两次任务写入磁盘，改变清单，然后只把临时目录位置交给一个全新的 Node 进程。
+
+新建 `tests/restart.mts` 并在 `final-lab` 运行 `node tests/restart.mts`。
+
+```ts
+import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
+import { mkdtemp, writeFile, readFile } from "node:fs/promises"
+import { join } from "node:path"
+import { tmpdir } from "node:os"
+import { fileURLToPath } from "node:url"
+import { ask } from "../agent/agent.mts"
+import { load } from "../session/history.mts"
+import { bytes, prepare } from "../session/compaction.mts"
+import { denyRead } from "../extensions/runner.mts"
+
+if (process.argv[2] === "child") {
+  const next = await ask(process.argv[3], "比较版本")
+  assert.deepEqual(next.calls, ["read"])
+  assert.equal(next.requests.length, 2)
+  assert.equal(next.requests[1].memory.mode, "summary")
+  assert.ok(next.requests.every(q => bytes(q) <= 512))
+  console.log(next.answer)
+} else {
+  const root = await mkdtemp(join(tmpdir(), "mini-pi-"))
+  const file = join(root, "history.jsonl")
+  const config = join(root, "tsconfig.json")
+  const set = (typescript: string) => writeFile(join(root, "package.json"),
+    JSON.stringify({ dependencies: { typescript }, note: "old-marker" }))
+  await set("5.8.3")
+  await writeFile(config, '{"compilerOptions":{"target":"ES2020"}}')
+  const first = await ask(root, "查版本")
+  assert.equal(first.answer, "声明版本 5.8.3")
+  assert.deepEqual(first.calls, ["read"])
+  const denied = await ask(root, "查版本", { extra: [denyRead] })
+  assert.deepEqual(denied.attempts, ["r1/read"])
+  assert.deepEqual(denied.calls, [])
+  assert.match(denied.answer, /策略拒绝/)
+  await set("^6.0.0")
+  const rows = await load(file)
+  const current = [{ role: "user", text: "比较版本" }] as const
+  const full = prepare(rows, current, 10000)
+  const short = prepare(rows, current, 512)
+  assert.match(JSON.stringify(full), /old-marker/)
+  assert.doesNotMatch(JSON.stringify(short), /old-marker/)
+  assert.deepEqual(short.memory, { mode: "summary", count: 2,
+    last: { seq: 1, version: "5.8.3" } })
+  console.log("请求字节", bytes(full), bytes(short))
+  const answer = execFileSync(process.execPath,
+    [fileURLToPath(import.meta.url), "child", root], { encoding: "utf8" }).trim()
+  assert.equal(answer, "上次 5.8.3，本次 ^6.0.0")
+  console.log(answer)
+  assert.deepEqual((await load(file)).map(e => e.seq), [1, 2, 3])
+
+  const controller = new AbortController()
+  await assert.rejects(ask(root, "查版本", {
+    signal: controller.signal,
+    onNotice(e) { if (e.kind === "delta") controller.abort() }
+  }), { name: "AbortError" })
+  await assert.rejects(ask(root, "查版本", { budget: 10 }), /超过预算/)
+  assert.equal((await load(file)).length, 3)
+  const no = await ask(root, "更新目标")
+  assert.deepEqual(no.calls, [])
+  assert.match(await readFile(config, "utf8"), /ES2020/)
+  const yes = await ask(root, "更新目标", { approved: true })
+  assert.deepEqual(yes.calls, ["edit"])
+  assert.match(await readFile(config, "utf8"), /ES2022/)
+  const forbidden = await ask(root, "查平台")
+  assert.deepEqual(forbidden.calls, [])
+  const platform = await ask(root, "查平台", { approved: true })
+  assert.deepEqual(platform.calls, ["bash"])
+  assert.match(platform.answer, /^结果 .+/)
+  assert.equal((await load(file)).length, 7)
+  console.log("中断、预算、审批、工具、续写通过")
+
+  const other = await mkdtemp(join(tmpdir(), "mini-pi-boundary-"))
+  const target = join(other, "tsconfig.json")
+  await writeFile(target, '{"compilerOptions":{"target":"ES2020"}}')
+  await assert.rejects(ask(other, "更新目标", { approved: true, budget: 150 }),
+    /超过预算/)
+  assert.match(await readFile(target, "utf8"), /ES2022/)
+  assert.deepEqual(await load(join(other, "history.jsonl")), [])
+  console.log("文件已变更，第二次请求超预算，无完成记录")
+}
+```
+
+### 第一步，确认程序只读了一次新文件
+
+子分支只执行一次 `ask`，`calls` 精确等于 `["read"]`。它两次请求模型，答案同时保留旧声明和当前声明。父进程读到 1、2、3 三个序号。若恢复等于把历史全部重跑，读取次数、序号或者历史值至少有一项会出错。
+
+### 第二步，核对压缩发生的位置
+
+在上面的固定夹具中，实际输出如下。
+
+```text
+请求字节 644 124
+上次 5.8.3，本次 ^6.0.0
+中断、预算、审批、工具、续写通过
+文件已变更，第二次请求超预算，无完成记录
+```
+
+644 和 124 是同一份旧历史和同一条新问题在不同预算下的大小。旧清单的 `old-marker` 在短视图里消失，来源序号和版本仍在。第二轮刚读取的文件内容可以再次出现这个标记，因此不应断言整个第二轮请求都不含这一串字。要检查的是 `memory` 部分。
+
+### 第三步，清点七条记录
+
+| 动作 | 新增行 | 应当看到的证据 |
+|---|---:|---|
+| 第一次查版本 | 1 | 实际读取，得到 5.8.3 |
+| 插件拒绝 | 1 | 有尝试，后端为空 |
+| 子进程比较 | 1 | 旧值和新值来自不同位置 |
+| 首片后取消、预算仅 10 | 0 | 均没有追加完成记录 |
+| 拒绝编辑、批准编辑 | 2 | 先读回 ES2020，再读回 ES2022 |
+| 拒绝查询、批准查询 | 2 | 跨次不复用编辑许可，最后才启动 Bash |
+
+### 第四步，解释一条空日志
+
+末尾单独新建第二个目录。将字节预算设为 150，第一次请求装得下，文件也真的改成了 ES2022。构造第二次模型输入时，即使压缩掉旧历史，本轮的调用和结果仍超过预算。程序抛错，尚未追加完成记录。
+
+这条反例有两个现实后果。没有完成记录无法证明写入没有发生。取消、超预算和保存失败也都无法回滚已经落盘的修改。要给真实编辑提供崩溃恢复，需要在操作前持久化意图，为结果不确定的任务保留待核对状态，重启后先查外部状态，再决定是否还需要执行。
+
+**最后一轮故障练习**　暂时去掉 `previous` 对 `!r.isError` 的检查。被拒绝记录中的文本不是依赖清单，解析会失败。恢复后只把 `loadPlugins` 内的 `every` 换成 `some`，第一个总是返回真的审计插件就会让拒绝失效。只使用本节固定样本，观察哪条断言首先阻止错误继续传播，然后恢复代码重跑。
+
+---
+
 # 10. 工程设计思考 · 从教学原型换回真实模块
 
 ## 10.1 是否应该自动重新执行失败的工具？
@@ -1531,7 +2316,7 @@ console.log("派发前取消和终项后断流均未执行工具")
 任选一条作为拓展，保留既有测试的行为约束。每替换一层先做对照实验，再改下一层。
 
 1. **模型与工具。** 用第二阶段的 Faux Provider 和第三阶段的 Agent 代替脚本，输入仍是两条模拟响应。沿用第 10 讲的可替换后端做法，用 `createReadTool` 接入读取，验证拒绝后没有执行后端。
-2. **会话与扩展。** 用第四阶段的活动分支与压缩记录替换单份报告，用第 13 讲的扩展替代 `allow` 回调。模拟用户改主意，检查分支恢复不复用错误的授权。
+2. **会话与扩展。** 用第四阶段的会话树与压缩记录替换第二版的线性 JSONL，用第 13 讲的异步扩展事件替代同步检查器。模拟用户改主意，检查分支恢复不复用错误的授权。
 3. **交互终端。** 将 `demo.mts` 的观察者改为更新 `Panel` 后调用 `ui.requestRender()`，复用第 15 讲的控制器。用带延迟的脚本流为人工取消留出时间。观察取消后有无迟到回答。真实 SDK 要分开处理 `agent_end` 和 `agent_settled`。
 
 ---
@@ -1553,6 +2338,14 @@ flowchart TD
     E -->|回答| I[完整文本替换预览]
     I --> J[保存报告]
     J --> K[只读查看]
+```
+
+在图外再画一条跨进程的返回路径。
+
+```text
+完成记录 → 读取历史 → 选择完整视图或提取摘要
+                         ↓
+新问题 → 请求一 → 工具结果 → 重新检查预算 → 请求二 → 追加记录
 ```
 
 图里有两条返回模型的路径。把工具计数器放在真正执行的位置，分别沿允许和拒绝两条路径走一遍。两条路径都可能给出最终回答，只有一条路径获得了新文件内容。
@@ -1600,6 +2393,17 @@ flowchart TD
 
 </details>
 
+### 追加一道跨进程推演题
+
+假设第 1 次成功读到 5.8.3，第 2 次被拒绝，第 3 次已修改文件，但在构造第二次请求时超出预算。只看日志能不能回答“文件现在是什么状态”？
+
+<details>
+<summary>参考推演</summary>
+
+不能。前两次有完整历史。第 3 次可能已经完成了外部写入，却没有完成记录。恢复后先获取适当权限并核对实际文件，再决定是否需要补记或重试。上次成功的版本仍是历史信息，不能拿来替代当前读取。
+
+</details>
+
 ## 12.4 开放思考题
 
 先让同伴删除一个条件，保留其他代码。你要靠测试定位缺失的约束。接着回答四个问题。为何不能一看到调用项就执行？为什么本地调用 ID 集合不能保障跨进程重试安全？什么时候只保存答案就够了？用哪两种相互独立的证据判断成功？
@@ -1620,18 +2424,51 @@ flowchart TD
 
 对照 [Agent Core 工具测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/test/agent-loop.test.ts#L358-L452)、[会话运行收尾](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/agent-session.ts#L2037-L2082) 和 [SDK 最小示例](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/examples/sdk/01-minimal.ts)。这些入口分别验证执行、恢复控制和应用装配。课堂的 `allow` 函数、`Notice` 与 `report.json` 都是教学接口，并非 Pi 的扩展或会话格式。
 
+| 回看位置 | 在 Mini Pi 中找到的对应点 | 迁移时必须重新核实 |
+|---|---|---|
+| [流的终态](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/utils/event-stream.ts#L97-L126) | engine.mts 的终项检查 | 错误消息也可以结算结果 |
+| [工具循环](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L481-L512) | dispatch 前的检查 | 截断和多调用的处理 |
+| [上下文压缩](https://github.com/earendil-works/pi/tree/v1.12.0/packages/coding-agent/src/core/compaction) | prepare 与 previous | 模型 Token、切点与原记录 |
+| [会话存储](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/session-manager.ts) | load 与 append | 活动叶子、分支和恢复 |
+| [扩展分发](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/extensions/runner.ts#L1262-L1281) | loadPlugins | 异步处理器和阻止决定 |
+| [界面调度](https://github.com/earendil-works/pi/blob/v1.12.0/packages/tui/src/tui.ts#L1404-L1441) | Panel.accept | 组件更新和真实终端绘制 |
+
 从官方工具测试里选一个断言，找出原型中的对应断言。再从会话代码里选一个原型没有的能力，例如自动继续，说明接入后哪条关于结束的判断需要重写。最后看 SDK 如何创建会话，列出切换真实模型才需要的配置。
 
 ---
 
 # 14. 本讲总结
 
+第一讲画下的两次模型请求，现在可以从代码里逐步走完。再加上权限、取消和跨进程恢复，就能回答之前单靠屏幕回答不了的问题。
+
+**第一，完整响应决定能否继续。**
+
+模型可以逐段显示文字，只有流正常结束并通过终项校验，调用才会交给运行时。
+
+**第二，工具结果给下一轮提供证据。**
+
+用调用 ID 配对，再改变真实输入，才能验证回答确实跟随文件内容变化。
+
+**第三，策略和执行要分别观察。**
+
+尝试记录与后端计数回答两个不同问题。拒绝也会产生可供模型解释的结果。
+
+**第四，历史和当前请求各有用途。**
+
+保留完整记录用于核对，给模型的摘要保留旧事实及来源。今天的版本仍然要重新读取。
+
+**第五，界面、外部操作和持久化各有自己的完成时刻。**
+
+文件可能已经写入，模型的第二次请求却没有发出。检查实际副作用，才能安全地决定如何恢复。
+
+## 毕业验收清单
+
 | 老师问什么 | 你可以当场展示 |
 | --- | --- |
 | 答案为什么可信？ | 更换样例版本，观察回填、最终消息和报告同时改变 |
 | 权限放在哪里？ | 给出调用前策略位置，演示拒绝结果有原 ID、计数为 0 |
 | 中止和失败怎么区分？ | 对比耗时、错误和取消后的面板终态 |
-| 历史可恢复到哪里？ | 打开已存快照，说明活动分支和跨进程继续的能力边界 |
+| 历史可恢复到哪里？ | 先打开快照，再启动新进程续问，解释单写者与完整记录的限制 |
 | 要增加一个供应商，改哪些文件？ | 指向模型流接口，说明组件、工具和会话何处复用 |
 
 若还想提高覆盖率，先对照各阶段的失败样例。模型层看第 04 讲截断，运行时看第 07–08 讲并发与取消，会话层看第 11–12 讲压缩和历史，扩展层看第 13–14 讲拒绝与过期证据，显示层看第 15 讲终端模式恢复。每个新增场景都记录一项状态断言和一项事件或次数断言，方便分层定位。
@@ -1642,8 +2479,8 @@ flowchart TD
 
 # 15. 结课后的下一次迭代
 
-回到第 01 讲，再回答一次“这个项目使用了哪些依赖”。目前毕业项目只核对单个版本。下一次迭代可以增加 `dependencies` 和 `devDependencies` 两列，给每个字段附上证据来源。测试至少覆盖同名依赖、缺少字段、版本范围和拒绝读取。最后向同伴解释，为什么即使列出了全部声明，仍不能断言机器上安装的确切版本。
+回到第 01 讲，再回答一次“这个项目使用了哪些依赖”。目前的依赖查询只核对单个声明。下一次迭代可以增加 `dependencies` 和 `devDependencies` 两列，给每个字段附上证据来源。测试至少覆盖同名依赖、缺少字段、版本范围和拒绝读取。最后向同伴解释，为什么即使列出了全部声明，仍不能断言机器上安装的确切版本。
 
 ---
 
-[上一节 · 第 14 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/05-extensions.md#lesson-14) · [下一节 · 回到课程总览](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/README.md)
+[上一讲 · 第 15 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/06-project.md#lesson-15) · [下一节 · 回到课程总览](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/README.md)
