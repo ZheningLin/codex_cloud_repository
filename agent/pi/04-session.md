@@ -593,7 +593,7 @@ try {
 
 ## 8.6 阅读点六：界面看到了消息，为什么日志里还没有它？
 
-回到 [AgentSession 的事件转发与记录](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/agent-session.ts#L1262-L1288)。把下面这段按执行顺序读一遍。中间省去了自定义消息分支的内部实现。
+回到 [AgentSession 的事件转发与记录](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/agent-session.ts#L1262-L1308)。把下面这段按执行顺序读一遍。中间省去了自定义消息分支的内部实现。
 
 ```ts
 await this._emitExtensionEvent(event);
@@ -602,6 +602,7 @@ this._emit(event.type === "agent_end" ? { ...event, willRetry: this._willRetryAf
 // …
 if (event.type === "message_end") {
     let entryId: string | undefined;
+    // …
     if (event.message.role === "custom") {
         // …
     } else if (
@@ -987,6 +988,8 @@ Agent 处理消息和工具。会话选择历史、准备输入并协调后续�
 下一讲将亲手实现一个只允许编辑指定配置文件的入口，并用拒绝、过期和批准三类测试核对写入次数。
 
 ---
+
+[上一讲 · 第 08 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/03-runtime.md#lesson-08) · [课程总览](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/README.md) · [下一讲 · 第 10 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/04-session.md#lesson-10)
 
 <a id="lesson-10"></a>
 
@@ -2029,6 +2032,8 @@ A 正在编辑配置，B 要整体覆盖同一路径，C 处理另一个文件�
 下一讲将让第 09 讲的 SDK 助手真实执行一次压缩，并在下一次模型请求的接收端核验结果。
 
 ---
+
+[上一讲 · 第 09 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/04-session.md#lesson-09) · [课程总览](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/README.md) · [下一讲 · 第 11 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/04-session.md#lesson-11)
 
 <a id="lesson-11"></a>
 
@@ -3115,6 +3120,8 @@ try {
 下一讲将编写一个小型会话管理程序，关闭一个进程，再用另一个进程打开日志、选择方案和继续追加。
 
 ---
+
+[上一讲 · 第 10 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/04-session.md#lesson-10) · [课程总览](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/README.md) · [下一讲 · 第 12 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/04-session.md#lesson-12)
 
 <a id="lesson-12"></a>
 
@@ -4237,4 +4244,4 @@ try {
 
 ---
 
-[上一节 · 第 08 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/03-runtime.md#lesson-08) · [总览](README.md) · [下一节 · 第 13 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/05-extensions.md#lesson-13)
+[上一讲 · 第 11 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/04-session.md#lesson-11) · [课程总览](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/README.md) · [下一讲 · 第 13 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/05-extensions.md#lesson-13)
