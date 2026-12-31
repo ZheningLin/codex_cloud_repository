@@ -2285,22 +2285,43 @@ mini-pi/
 
 <a id="lesson-02"></a>
 
-## 第 02 讲 · 从零实现一个最小 Agent
+# 第 02 讲：从零实现一个最小 Agent
 
-> **Pi Agent 框架深度解析 · 从极简内核到可扩展 Agent**
-> 第一阶段 · [Pi v1.12.0](https://github.com/earendil-works/pi/tree/v1.12.0/packages) · ★★★☆☆ · 120 分钟
+> **课程名称**：《Pi Agent 框架深度解析：从极简内核到可扩展 Agent》  
+> **课程阶段**：第一阶段 · 建立整体认知  
+> **源码版本**：[Pi v1.12.0](https://github.com/earendil-works/pi/tree/v1.12.0)  
+> **预计学习时间**：120 分钟  
+> **难度等级**：★★★☆☆
 
-### 0. 本讲导读
+---
+
+## 0. 本讲导读
 
 这次让模型提出正确的文件名，却让工具悄悄失效。只要程序还能凭空返回 `5.8.3`，就说明我们的测试没有把回答与证据绑在一起。最终要做出一个**换掉文件内容就会改变答案，拿掉工具结果就不能回答**的程序。
 
-#### 0.1 学习目标
+上一讲的问题是“谁来读文件”。现在给自己一个约束：手上没有模型账号，能不能在本地把整条流程跑通？
+
+先不要打开编辑器。想象同事交来一个能答出 5.8.3 的程序，你想知道下面几件事。
+
+- 它真的需要工具吗？换成问候语，工具会不会照样跑？
+- 读取函数和决定读什么的函数能否互相替换？
+- 如果一次请求产生了调用，下一次请求如何知道哪份结果属于它？
+- 模型不断重复同一句请求时，谁能让它停下来？
+- 如果单元测试只检查答案，怎样发现工具多读了一次？
+
+我们会有意把“模型”写成一个确定的函数。这样每次只改变一个条件，就能把上面的疑问变成可以复现的测试。
+
+### 0.1 学习目标
 
 - [ ] 能用联合类型区分回答和调用
 - [ ] 能在错误路径保留调用 ID
 - [ ] 能用变化的输入揭穿写死的答案
 
-#### 0.2 学习路线
+- [ ] 不看实现画出两轮请求中的四条消息。
+- [ ] 能解释运行上限与实际执行次数的区别。
+- [ ] 能对照 Pi 源码指出教学原型省略的三个步骤。
+
+### 0.2 本讲学习路线
 
 | 分钟 | 任务 | 检查成果 |
 | --- | --- | --- |
@@ -2331,7 +2352,31 @@ sequenceDiagram
 
 先跟踪每个接口的输入和输出。`inspectVersion` 需要的数据是历史，它不接收文件表。`dispatch` 持有工具函数，它无需分析“TypeScript 版本”这句话。`run` 拿到两者后只协调执行顺序。任何一层发生变化，都可以单独替换它来测试。
 
-### 1. 先约定边界，再选实现顺序
+---
+
+# 1. 先约定边界，再选实现顺序
+
+## 1.1 从最后一条断言倒推文件结构
+
+```text
+mini-pi/
+├── types.mts        消息协议
+├── model.mts        读取历史并做一次决定
+├── tools.mts        创建工具表、执行和封装失败
+├── agent-loop.mts   保存决定与结果，选择继续还是返回
+├── main.mts         组装依赖，启动一次任务
+└── agent.test.mts   改变输入，验证行为
+```
+
+这里把预告里的 `.ts` 后缀统一写作 `.mts`，让 Node 明确采用 ES 模块。文件职责不变。先建立两个事实。模型函数不持有样例文件，工具函数也拿不到用户问题。两边交换的信息都要经过运行时。代码在同一进程执行，这种参数约定便于测试，不能隔离不可信代码。
+
+## 1.2 建立实验目录
+
+```bash
+mkdir mini-pi
+cd mini-pi
+node -v
+```
 
 使用 Node.js 22.19 或更高版本。新建一个空目录 `mini-pi`，以下六个代码块分别保存为标题中的文件。`.mts` 表示采用 ES 模块的 TypeScript，Node 直接擦除可擦除的类型，执行时不做静态类型检查。无第三方库、无模型密钥。这个实验只在内存里读取两份模拟文件，避免课程意外读取你机器上的资料。
 
@@ -2345,9 +2390,24 @@ sequenceDiagram
 
 下方按文件给出最终代码。边学边做时，可以先只输入一个函数，等理解了它的输入与输出再补下一个。这里用一个助手决策代表一轮，最多请求一个工具。Pi 的真实消息允许多个内容块和多个调用，第 07 讲将检验这个差异。
 
-### 2. V1 · 把模型看作一个函数
+---
 
-#### `types.mts`
+# 2. V1 · 把模型看作一个函数
+
+## 2.1 先区分两种助手消息
+
+普通聊天只有一种成功结果，即可以拿去显示的文字。现在把下面两个值交给同一个展示函数，它应该怎么做？
+
+```typescript
+const reply = { role: "assistant", text: "你好" }
+const request = { role: "assistant", id: "r1", name: "read", path: "package.json" }
+```
+
+它们的 `role` 完全一样。直接打印 `text` 会把第二个值显示为 `undefined`。这里约定顶层有 `text` 的助手输出表示回答，另一种助手输出表示需要运行时执行的请求。这条约定只在本课的 `Call | Reply` 内成立，工具结果也有 `text`，不能对所有消息照搬这个判断。
+
+## 2.2 把决定写成类型
+
+## `types.mts`
 
 ```ts
 export type Call = { role: "assistant"; id: string; name: string; path: string }
@@ -2360,7 +2420,7 @@ export type Tool = (path: string) => Promise<string>
 
 用 `"text" in action` 区分回答和工具请求。决策函数只接收历史和工具名，无法通过这个接口直接读取文件。先在纸上把模型写成 `async () => ({ role: "assistant", text: "你好" })`。无论谁问什么，它都直接回答，这就是 V1 的最小情形。
 
-#### `model.mts`
+## `model.mts`
 
 换成一个严格遵循剧本的模型。它没有语言理解能力，只支持检查声明版本这一个任务。故意让它在缺少证据时抛错，可以暴露循环实现的缺陷。
 
@@ -2386,7 +2446,7 @@ export const inspectVersion: Model = async (history, names) => {
 
 这里的固定 ID 只用于一次调用的脚本。支持第二次读取时要产生新 ID。另一个刻意限制是只检查 `dependencies`。现实项目还可能在 `devDependencies` 或工作区配置里声明版本，不能把本例推论扩大到整个项目。
 
-#### 2.1 验证 V1 的直接回答
+## 2.3 验证 V1 的直接回答
 
 先用 Node 模拟一个仅返回文本的模型。下面的命令独立于其他文件。
 
@@ -2404,9 +2464,32 @@ node --input-type=module -e 'const model = async () => ({ role: "assistant", tex
 
 一个常见误解是把 toolResult 的 `text` 当作模型最终答案。这里它是待分析的 JSON 字符串。先配对，再查 `isError`，最后解析字段。若顺序反过来，读取失败给出的文本可能会被 `JSON.parse` 当成无效 JSON，而处理器没有机会解释原始读取失败。
 
-### 3. V2 和 V3 · 把工具登记与执行分开
+---
 
-#### `tools.mts`
+# 3. V2 和 V3 · 把工具登记与执行分开
+
+## 3.1 V2：同一个名字的两种用途
+
+现在有一个新问题。模型应该收到读取函数本身吗？
+
+```mermaid
+flowchart LR
+    R[工具表] -->|keys| M[模型只看到名字]
+    M -->|read 与 path| D[派发器]
+    R -->|get| D
+    D --> F[真正的函数]
+    F -->|字符串或异常| T[带 ID 的结果]
+```
+
+注册工具时，`Map` 的键让模型知道可选名称，值留在宿主侧。这个最小模型已经知道 read 接受 path。换成通用模型，还要把工具说明和参数 schema 发出去。第 07 讲会把这一步加回来。
+
+试着在调用产生以后删除注册表里的 read。模型看到名字的时刻与派发器查表的时刻不同，因此派发器仍得处理未知名称。若没有这道检查，调用 `undefined` 产生的报错很难直接告诉使用者缺少哪项能力。
+
+## 3.2 V3：把一次调用变成可配对的结果
+
+下面先看 `makeTools` 如何用闭包保存文件表，再看 `dispatch` 如何面对查找失败、参数不合法和后端异常。
+
+## `tools.mts`
 
 ```ts
 import type { Call, Result, Tool } from "./types.mts"
@@ -2438,7 +2521,9 @@ export async function dispatch(call: Call, tools: Map<string, Tool>): Promise<Re
 
 注册表的键是工具名，值是可执行函数。模型只得到键。调用方拿到结构化请求后，再根据名称找函数。这意味着可以给 `read` 换一个实现，而不必重写循环。`dispatch` 把可预期的调用失败变成模型可见的错误结果。生产代码还应区分内部故障、取消与可恢复错误，并对错误文本脱敏。
 
-### 4. 单独验证工具派发
+---
+
+# 4. 单独验证工具派发
 
 保存本节工具文件后，在 `mini-pi` 目录执行下面命令。它不经过模型，可以验证 V2 与 V3 的边界。
 
@@ -2455,9 +2540,41 @@ JS
 
 第一条结果 `isError` 为 `false`，内容包含 `5.8.3`。后两条为 `true`，第一条异常属于注册表找不到函数，第二条属于找到函数后读取失败。三条都应带 `toolCallId: "r1"`。这里复用 ID 只是为了比较三个彼此独立的调用。一次正式 Run 中要给每项操作独立编号。
 
-### 5. V4 · 用历史连接两次请求
+## 4.1 三条路径的分岔点
 
-#### `agent-loop.mts`
+| 输入变化 | 能查到函数 | 进入 read | 得到项目内容 |
+| --- | --- | --- | --- |
+| 名称改为 unknown | 否 | 否 | 否 |
+| 路径改成空串 | 是 | 否 | 否 |
+| 路径改成 absent | 是 | 是 | 否 |
+| 保持原样 | 是 | 是 | 是 |
+
+给 `read` 入口加一行 `console.count("read")`，依次输入四组数据。最后计数应为 2。若统计的是 `dispatch` 的入口，计数将是 4。运维报表里的“工具调用次数”究竟指哪一个？写下你的定义，再选择插桩位置。
+
+---
+
+# 5. V4 · 用历史连接两次请求
+
+## 5.1 为什么一轮只调用一次模型
+
+先把循环缩成一张判断图。注意返回答案的箭头在派发之前，派发之后要回到预算检查。
+
+```mermaid
+flowchart TD
+    A[写入用户问题] --> B{还有轮次吗}
+    B -->|有| C[生成并保存助手决定]
+    B -->|无| G[报告超限]
+    C --> D{包含 text 吗}
+    D -->|是| E[返回完整历史]
+    D -->|否| F[执行并保存结果]
+    F --> B
+```
+
+如果把 `await model` 放到派发器内部，工具要知道如何继续推理，直接回答和使用工具会形成两套停止条件。把所有请求收回循环顶部后，轮次计数就只有一个更新位置。
+
+## 5.2 让执行顺序显式可见
+
+## `agent-loop.mts`
 
 ```ts
 import type { Message, Model, Tool } from "./types.mts"
@@ -2478,7 +2595,7 @@ export async function run(input: string, model: Model, tools: Map<string, Tool>,
 
 先预测两次模型调用收到的数组长度。初始只有用户消息，第一轮加入调用和结果，第二次请求带三条消息。返回时再加入最终回答，历史共四条。数组展开产生浅拷贝，避免之后的 `push` 改变先前的数组长度，但内部对象仍共享。若模型能修改对象，必须另外设计不可变约束。
 
-#### `main.mts`
+## `main.mts`
 
 ```ts
 import { run } from "./agent-loop.mts"
@@ -2497,7 +2614,9 @@ console.log(task.history.map(m => m.role).join(" → "))
 user → assistant → toolResult → assistant
 ```
 
-### 6. 在每个决策点冻结历史
+---
+
+# 6. 在每个决策点冻结历史
 
 | 时点 | 运行时历史 | 下一步有权得出什么 |
 | --- | --- | --- |
@@ -2510,9 +2629,37 @@ user → assistant → toolResult → assistant
 
 先关注一个容易漏掉的边界条件。把 `maxTurns` 设为 1，让模型请求读取。第一次模型调用占用唯一预算，工具仍然执行，随后循环抛错。限制决策次数只控制请求模型的次数。要限制工具支出，还应在 `dispatch` 之前检查独立预算。若工具具有写入副作用，抛错也不会撤销已经发生的写入。
 
-### 7. V5 · 用测试区分正确和碰巧答对
+## 6.1 手工执行第二次请求
 
-#### `agent.test.mts`
+暂时不看 `inspectVersion` 的返回值，把第二轮末尾两条输入抄在纸上。
+
+```json
+[
+  {"role":"assistant","name":"read","id":"r1","path":"package.json"},
+  {"role":"toolResult","toolCallId":"r1","text":"{\"dependencies\":{\"typescript\":\"5.8.3\"}}","isError":false}
+]
+```
+
+第一步取倒数第二条，检查是不是调用。第二步检查最后一条的角色和 ID。第三步确认读取成功。最后才解析字符串。把结果 ID 改成 r2，哪一步会失败？第二步。即使内容完全正确，也不能把这份证据归给 r1。
+
+## 6.2 四条消息怎样变成六个观察点
+
+| 观察点 | 历史长度 | 可记录的值 |
+| --- | ---: | --- |
+| 提交问题 | 1 | 用户意图 |
+| 第一次进入模型 | 1 | 可用工具名 |
+| 决定已保存 | 2 | r1 和目标路径 |
+| 工具刚返回 | 2 | 局部变量 result |
+| 回填完成，第二次进入模型 | 3 | r1 的结果 |
+| 返回前 | 4 | 最终回答 |
+
+这里的观察点是断点位置，原型没有实现 Pi 的事件总线。尤其注意第四行，此时在调试器里能看见 `result`，检查历史却还找不到它。把日志放在 `push` 两侧，能区分执行失败和记录遗漏。
+
+---
+
+# 7. V5 · 用测试区分正确和碰巧答对
+
+## `agent.test.mts`
 
 ```ts
 import test from "node:test"
@@ -2571,15 +2718,195 @@ test("模型不断请求工具时恰好执行三轮", async () => {
 | 把回答写死为 `5.8.3` | 变更版本的用例失败 | 单个样本掩盖了假成功 |
 | 将循环条件改为 `turn < maxTurns` | 计数从 3 变为 2 | 明确预算包含第几轮 |
 
-### 8. 源码精读 · 三处值得停下来的分支
+---
 
-先读 `run` 中的 `history.push(action)`。即使下一行直接返回，也要先保存助手回答。把追加动作放在返回分支之后，会出现用户看到答案，保存记录里却查不到答案的情况。写一条断言比较 `history.at(-1)` 和 `answer`。
+# 8. 源码精读：从四条消息回到真实内核
 
-再读 `dispatch` 的错误路径。把“未知工具”改为抛出未捕获的异常，观察 `run` 在哪一行离开。异常跨出循环以后，脚本模型再也没有机会解释失败。把可预计的执行错误编码成带 ID 的结果，能让下一轮有材料可用。不能继续的程序错误仍应暴露给调用者。
+回到 Pi 仓库，今天只打开 `packages/agent/src/agent-loop.ts`。在纸上画两列，左边记录我们自己的变量，右边写 Pi 的变量。每读完一个位置都要能指出一个实现差异。
 
-最后查看真实 Pi 的 [runLoop](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L172)。在内层找到工具结果进入上下文的位置，沿着继续条件回到模型请求。再找一次外层循环的输入来源。我们的 `for` 只演示前一条路径，尚不能接收运行期间追加的任务。
+```text
+runAgentLoop → streamAssistantResponse → prepareToolCall
+             → executePreparedToolCall → runLoop 中的回填
+```
 
-### 9. 动手实验 · 两份文件，部分成功
+这是阅读顺序。`runLoop` 实际包住后面几步，派发还经过批次调度。
+
+
+## 8.1 阅读点一：用户消息从哪里进入本次运行？
+
+源码：[`agent/src/agent-loop.ts` 第 119–124 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L119-L124)
+
+先打开 `runAgentLoop`。教学代码用一条用户消息初始化 `history`。如果会话里昨天已有十条消息，今天的执行应该返回十一条新消息吗？
+
+```typescript
+const initialMessages = declareToolChanges(context, prompts);
+const newMessages: AgentMessage[] = [...initialMessages];
+const currentContext: AgentContext = {
+    ...context,
+    messages: [...context.messages, ...initialMessages],
+};
+```
+
+请圈出两次展开运算。`newMessages` 从本次初始消息开始，`currentContext.messages` 还包括传入的历史。假设没有工具变化，初始消息只有一个问题，那么两边长度分别为 1 和 11。旧消息供模型参考，调用方若把这十一条全部追加回原历史，就会重复保存昨天的记录。
+
+**观察重点**　`declareToolChanges` 也可能影响初始消息。断点应设在它返回后。不能永远把用户输入条数当作初始消息条数。
+
+
+---
+
+## 8.2 阅读点二：模型看到的数组和运行时记录相同吗？
+
+源码：[`agent/src/agent-loop.ts` 第 397–406 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L397-L406)
+
+从 `streamAssistantResponse` 的入口往下读，到调用供应商之前停下。找出可选步骤和必经步骤。
+
+```typescript
+// Apply context transform if configured (AgentMessage[] → AgentMessage[])
+let messages = context.messages;
+if (config.transformContext) {
+    messages = await config.transformContext(messages, signal);
+}
+
+// Convert to LLM-compatible messages (AgentMessage[] → Message[])
+const llmMessages = await config.convertToLlm(messages);
+
+const llmContext = normalizeContext({ messages: llmMessages });
+```
+
+先由 `transformContext` 选择或整理消息，然后由 `convertToLlm` 转换消息类型，再规范化请求上下文。教学版的 `[...history]` 只复制容器，没做这三件事。
+
+假设运行时有三条记录，转换时误删工具结果。应在哪里打断点？依次记录 `context.messages`、`messages`、`llmMessages` 中的 r1。第一次看不到结果的位置就是需要检查的转换边界。不要把完整私有文件写进日志，记录角色、ID 与长度即可。
+
+
+---
+
+## 8.3 阅读点三：模型请求一个不存在的工具时，谁负责拒绝？
+
+源码：[`agent/src/agent-loop.ts` 第 725–736 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L725-L736)
+
+沿 `prepareToolCall` 找到按名字查找的那一行。把模型请求改成 `read_missing`，预测参数校验有没有机会执行。
+
+```typescript
+const tool = tools.find((t) => t.name === toolCall.name);
+if (!tool) {
+    return {
+        kind: "immediate",
+        result: createErrorToolResult(config.missingToolError?.(toolCall) ?? `Tool ${toolCall.name} not found`),
+        isError: true,
+    };
+}
+
+try {
+    const preparedToolCall = prepareToolCallArguments(tool, toolCall);
+    const validatedArgs = validateToolArguments(tool, preparedToolCall);
+```
+
+查找失败后立刻返回 `immediate`，不会走到参数校验，更不会执行工具。工具存在时，还会先准备参数，再校验。对照教学版的 `tools.get`、路径检查和 `catch`。两者都需要把错误带回流程，真实实现还保留前置钩子等介入位置。
+
+试着把名字改回 read，并完全省略必填的 path。此时查表成功，失败位置移到参数校验。Pi 的校验流程可能把数字转换成字符串，不能用数字路径断定校验必然失败。给这两条路径分别写断言，才能知道失败发生在注册还是参数准备阶段。
+
+
+---
+
+## 8.4 阅读点四：真正执行发生在哪一行？
+
+源码：[`agent/src/agent-loop.ts` 第 834–847 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L834-L847)
+
+现在只找产生外部操作的那一个 `await`。与 `await tool(call.path)` 对照，真实工具额外收到了什么？
+
+```typescript
+try {
+    const result = await prepared.tool.execute(
+        prepared.toolCall.id,
+        prepared.args as never,
+        signal,
+        (partialResult) => {
+            if (!acceptingUpdates) return;
+            updateEvents.push(Promise.resolve(onUpdate(partialResult)));
+        },
+    );
+    const durationMs = elapsed();
+    acceptingUpdates = false;
+    await Promise.all(updateEvents);
+    return { result, isError: result.isError === true, durationMs };
+```
+
+第一个参数关联调用，第二个是准备后的参数。信号允许工具配合取消，回调允许上报部分结果。`acceptingUpdates` 关闭后，迟到的更新会被忽略，已收集的更新要等到处理完才返回。
+
+**想一想**　收到进度 90% 后能否认为读取成功？还不能。执行函数可能抛错，正常返回也可以携带 `isError`。我们的最小实现只接收字符串，因而要用异常表达读取失败。
+
+
+---
+
+## 8.5 阅读点五：工具返回以后，为什么还要追加两次？
+
+源码：[`agent/src/agent-loop.ts` 第 276–287 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L276-L287)
+
+把断点从工具函数跳回 `runLoop`。从 `executedToolBatch` 开始读。先假设正常完成且有一条结果。
+
+```typescript
+    const executedToolBatch =
+        message.stopReason === "length"
+            ? await failToolCallsFromTruncatedMessage(toolCalls, emit)
+            : await executeToolCalls(currentContext, message, config, signal, emit);
+    toolResults.push(...executedToolBatch.messages);
+    hasMoreToolCalls = !executedToolBatch.terminate;
+
+    for (const result of toolResults) {
+        currentContext.messages.push(result);
+        newMessages.push(result);
+    }
+}
+```
+
+两个 `push` 写向不同数组。前者供之后的推理使用，后者供外部获取本次新增记录。删掉前者，外部可能看见结果而下一次模型调用缺少结果。删掉后者，内核仍可能正确回答，但返回的新增记录不完整。
+
+再把 `stopReason` 改成 `length` 做纸面推演。即便助手消息里看起来有完整调用，参数仍可能被截断。Pi 走失败结果分支，阻止实际执行。教学版始终一次返回完整决定，尚未处理截断。到第 04 讲请带着这个问题继续读。
+
+---
+
+# 9. 动手实验
+
+## 实验一：用计数器检验 V1–V5（约 10 分钟）
+
+先在六个文件所在目录执行 `node --test agent.test.mts`。只有基线五项全绿时才继续。将下列代码保存成额外的 `probe.mts`。
+
+```ts
+import assert from "node:assert/strict"
+import { run } from "./agent-loop.mts"
+import { inspectVersion } from "./model.mts"
+import { makeTools } from "./tools.mts"
+
+for (const limit of [1, 2]) {
+  let reads = 0
+  const tools = makeTools("^6.0.0")
+  const read = tools.get("read")!
+  tools.set("read", async path => { reads++; return read(path) })
+  const lengths: number[] = []
+  const job = run("查版本", async (h, names) => {
+    lengths.push(h.length)
+    return inspectVersion(h, names)
+  }, tools, limit)
+  if (limit === 1) await assert.rejects(job, /轮次超限/)
+  else assert.equal((await job).answer, "^6.0.0")
+  assert.deepEqual(lengths, limit === 1 ? [1] : [1, 3])
+  assert.equal(reads, 1)
+  console.log({ limit, lengths, reads })
+}
+```
+
+运行 `node probe.mts`。在看输出前先填最后两列。
+
+| 预算 | 模型请求时的历史长度 | read 进入次数 | 任务结果 |
+| --- | --- | ---: | --- |
+| 1 | 1 | 1 | 抛出超限错误 |
+| 2 | 1、3 | 1 | 返回 ^6.0.0 |
+
+第一行最值得停下来。外部收到异常，工具却确实跑了一次。如果把工具换成发送通知，调用方捕获异常就重跑会有什么后果？先确认先前动作的结果，再考虑重试。真实写入需要单独设计去重和恢复机制。
+
+## 实验二：两份文件，部分成功（约 15 分钟）
+
+继续使用原始六个文件，不保留故障注入的改动。先画出三次请求各自携带的消息，再执行下一段脚本。
 
 **作业。** 添加读取 `tsconfig.json` 的第二次调用，同时汇报版本与编译目标。先写测试，再改脚本模型。删除第二个文件时，报告中必须保留已经确认的版本，并说明编译目标未知。
 
@@ -2645,22 +2972,93 @@ console.log(partial.answer)
 2. 第二个工具失败时，已有依赖证据仍然有效。测试检查了正确的部分结果与后续错误，两个条件都要满足。
 3. 若把 `r2` 查询错误写成 `r1`，工具结果虽然存在，程序会尝试从第一份 JSON 里读 `compilerOptions`。这说明只测试“结果数组非空”太宽松。
 
-### 10. 工程设计思考
+### 实验记录表
+
+| 输入 | 第二次读取 | 最后一次请求要看到什么 | 最终回答 |
+| --- | --- | --- | --- |
+| 两份样例齐全 | 成功 | r1 与 r2 都成功 | 5.8.3 / ES2022 |
+| 第二份文件不可用 | 失败 | r1 成功、r2 报错 | 5.8.3 / 未知 |
+
+若第一次读取就失败，先检查脚本是否仍然请求第二份文件。比较两种处理办法：立刻返回可以节省请求次数，继续查询能保留另一项独立结论。把这项选择写入验收表。
+
+---
+
+# 10. 工程设计思考
+
+## 10.1 如何减少一次请求？
 
 设第二项任务不依赖第一项，能否把两个读取放在同一轮？先写出预期历史。用户、含两个调用的助手消息、两条工具结果、最终回答，共五条。第二次模型请求带前四条。当前 `Call | Reply` 无法描述这样的助手消息，需要引入内容块数组，随后才能讨论哪些调用可以并行。
 
+## 10.2 文件名能替代 ID 吗？
+
 再考虑两个工具都用 `r1`。即使路径不同，按 ID 检索也会发生歧义。可以在派发前维护已见 ID 集合，碰到重复值就停止，避免带着含糊证据继续。用两个相同文件名、不同结果的调用检查设计，文件名无法替代调用 ID。
 
-### 11. 本讲知识地图
+## 10.3 类型声明能约束外部输入吗？
 
-```text
-模型接口 → 接收历史与工具名，返回调用或回答
-工具注册 → 描述可用能力，执行器独立检查参数
-调度循环 → 先保存调用，再回填结果
-验收断言 → 改变真值后答案变化，缺少证据时失败
+在 `tools.mts` 中删去路径类型判断，试着从 JavaScript 传入数字。TypeScript 的声明在执行时已经擦除。即使上游使用同一份类型，来自网络的 JSON 仍需运行时校验。路径合法也不代表有权访问对应文件。
+
+## 10.4 谁来保存失败前的历史？
+
+`run` 在成功时返回数组，在超限时抛出异常。调用者捕获异常后拿不到局部历史。若要排查循环，最简单的改动是在每次保存后通知外部观察者。需要先约定观察者失败是否影响主任务，以及其中的敏感内容能否落盘。第 05 讲会看到 Pi 如何维护这些状态。
+
+---
+
+# 11. 本讲知识地图
+
+```mermaid
+mindmap
+  root((最小 Agent))
+    协议
+      回答和调用
+      结果与调用 ID
+    控制流
+      注册与验证
+      执行与回填
+      直接返回或超限
+    证据
+      改变文件版本
+      统计执行次数
+      检查部分失败
 ```
 
-### 12. 课后练习
+---
+
+# 12. 课后练习
+
+## 12.1 基础理解题
+
+谁拥有文件表？为什么要先保存调用？异常怎样变成消息？`maxTurns` 统计什么？ID 错配为什么要拒绝？`readonly` 能防止运行时修改吗？问候语需要几次派发？
+
+<details>
+<summary>核对基础概念</summary>
+
+文件表在工具闭包内。保存调用才能关联结果。派发器捕获异常并生成带 ID 的错误消息。预算按模型决策计数。错配会误用别的证据。只读类型在运行时不会自动冻结对象。直接问候可零派发。
+
+</details>
+
+## 12.2 架构分析题
+
+把 read 换成按订单号查询配送状态的工具。分别画出模型能看到的参数、执行器掌握的身份信息和结果需要保留的字段。
+
+<details>
+<summary>参考设计</summary>
+
+模型提出订单号。身份由宿主从已认证会话中取得，后端检查该身份能否访问订单。结果保留调用 ID、查询成功标记和获准展示的配送状态。把账号身份也交给模型自由生成会破坏权限边界。循环本身不用理解物流状态。
+
+</details>
+
+## 12.3 执行过程推演题
+
+若连续两个工具请求都成功，预算却只有 2，最终历史有几条？用户能看到两个字段的回答吗？
+
+<details>
+<summary>推演过程</summary>
+
+起始 1 条，每轮增加一次调用和一个结果。第二轮结束局部数组有 5 条，进入第三轮之前预算耗尽，无法生成总结，调用者收到异常。两个成功结果和一次失败任务可以同时成立。
+
+</details>
+
+## 12.4 开放思考题
 
 1. 让模型刻意修改收到的第一条消息。怎样保护已有历史？
 2. 配置缺失时，应把两个字段都标为未知吗？
@@ -2687,7 +3085,9 @@ console.log(partial.answer)
 
 </details>
 
-### 13. 本讲源码阅读清单
+---
+
+# 13. 本讲源码阅读清单
 
 | 教学代码 | Pi 源码入口 | 设计差异 |
 | --- | --- | --- |
@@ -2696,11 +3096,15 @@ console.log(partial.answer)
 | `for` 循环 | [runLoop](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L172) | 真实实现支持队列、多工具和显式继续 |
 | 返回的 `history` | [AgentState](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/types.ts#L389) | 真实状态还维护流式消息和待执行工具等信息 |
 
-### 14. 本讲总结
+---
+
+# 14. 本讲总结
 
 检查自己能否合上页面画出四条消息。第一条定义目标，第二条声明要做的操作，第三条带回可核查的数据，第四条使用数据给出结论。把第三条替换成错误结果，最后一条就需要说明缺失的信息。测试同时改变数据和失败方式，才能检验这条依赖关系。
 
-### 15. 下一讲预告
+---
+
+# 15. 下一讲预告
 
 如果模型 A 把调用放进消息数组，模型 B 却把参数拆成多段字符串，`run` 应该认识多少供应商字段？第 03 讲把这一变化放进模型适配层。
 
