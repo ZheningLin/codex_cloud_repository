@@ -8,13 +8,36 @@
 
 ## 第 13 讲 · Extension 的生命周期与控制边界
 
-**本讲目标**　能说清扩展的注册、绑定和调用顺序，并编写审批、审计和用量观察三个扩展。用 15 分钟拆解需求、30 分钟追源码、55 分钟实验、20 分钟验证异常路径。
+> **Pi Agent 框架深度解析 · 从极简内核到可扩展 Agent**
+> 第五阶段 · [Pi v1.12.0](https://github.com/earendil-works/pi/tree/v1.12.0/packages) · ★★★★☆ · 120 分钟
 
-### 1. 一个看似合理的错误方案
+### 0. 导读 · 被拒绝的修改为什么没有出现在日志里？
+
+一名同事安装了审批扩展。用户拒绝写入 `tsconfig.json`，控制台没有报错，审计后台也没有这次尝试。同事据此判断“模型没有请求写文件”。这个结论怎么验证？
+
+- [ ] 通过注册、绑定、触发、释放四个时刻解释 Extension 的生命周期。
+- [ ] 判断哪些事件可以阻止调用，哪些事件可以变换结果，哪些适合记录事实。
+- [ ] 用两个离线实验分别验证拒绝、放行、审计和用量统计。
+
+**时间安排**　需求与事件分类 15 分钟，生命周期与源码 30 分钟，实验 55 分钟，故障排查与练习 20 分钟。
+
+### 1. 把审批、执行、审计三个动作拆开
 
 假设你在 `tool_execution_end` 事件到达时才询问「允许修改 tsconfig.json 吗？」此时即便用户回答“不”，写操作也可能早已完成。把同一个问题移到 `tool_call`，你就有机会阻止工具执行。
 
 再看审计。如果只在 `tool_result` 记录日志，用户拒绝的那些调用恰好可能漏记。审批要早于副作用，审计则要覆盖正常和异常的收尾。
+
+先把用户的要求改写成三个独立的验收条件。第一，未经确认的写入尝试无法进入写后端。第二，拒绝的尝试有一条可关联的记录。第三，用户能查看自己的调用统计，即使此刻模型服务不可用。三项涉及的位置不同，一条“监听最后结果”的回调很难同时满足它们。
+
+| 课堂案例 | 操作是否应执行 | 审计应看到什么 |
+| --- | --- | --- |
+| c1 试图写文件，当前没有审批界面 | 否 | 一条失败终态，明确阻止原因 |
+| c2 读取配置，参数合法 | 可进入后续检查 | 若读取成功，一条成功终态 |
+| c3 使用了不存在的工具名 | 否 | 工具无法使用的错误终态 |
+
+本讲的最小审计器只记录 ID、工具名、错误标志和耗时。操作被阻止的具体原因还需要单独关联，留作课后扩展。
+
+### 2. 选择正确的扩展接口
 
 | 要解决的事 | 选用接口 | 观察或控制的对象 |
 | --- | --- | --- |
@@ -26,7 +49,39 @@
 | 调整返回内容 | `tool_result` | 已经产生的执行结果 |
 | 记录每次调用的终态 | `tool_execution_end` | 调用 ID、错误标志、耗时等 |
 
-### 2. 从注册到收尾
+第 09 讲的 `session.subscribe` 能看到运行进度。若在这个订阅回调里返回 `{block: true}`，能阻止写入吗？不能。运行时在具体决策点主动等待扩展钩子的返回值，普通通知订阅者没有这个决策接口。
+
+对照下面两段伪代码，找出实际的分岔点。
+
+```typescript
+// 教学伪代码。通知只负责把过程展示出去
+notify({type: "tool_execution_start", toolCallId: "c1"})
+
+// 决策钩子由调度者等待并读取结果
+const decision = await beforeToolCall({toolCallId: "c1", input})
+if (decision?.block) return blockedResult(decision.reason)
+return await execute(input)
+```
+
+如果审批界面关闭了怎么办？若调用可能写文件，需要明确默认策略。在本实验中无界面、未确认或用户拒绝都不允许继续。读取示例配置则可以继续进入后续检查。记住，“本处理器没有阻止”只代表通过这一个关口，后面的处理器或权限检查仍然可以拒绝。
+
+这里还有一个容易忽略的区别。用户输入的 `/audit-count` 可以由本地命令直接处理，模型不需要理解它。`registerTool` 暴露的是模型可请求的能力，一次命令处理成功不会自动产生模型工具事件。监控时应把命令使用和模型工具调用分开记账。
+
+### 3. 了解 Extension 在运行时的位置
+
+```mermaid
+flowchart TD
+    I[扩展文件或内联工厂] --> L[DefaultResourceLoader]
+    L --> R[会话中的 ExtensionRunner]
+    A[Agent Loop] --> S[AgentSession]
+    S <-->|调用前决策与执行后处理| R
+    R --> H[事件处理器]
+    R --> T[工具和命令定义]
+    H --> U[可选 UI 能力]
+    H --> D[审计与统计]
+```
+
+`ExtensionAPI` 是工厂拿到的注册与交互入口。`ctx` 是 Pi 在处理事件时提供的当前上下文。前者适合声明“我要处理哪些事件”，后者适合判断“这个事件发生时有没有可用界面”。不能在扩展打开的那一刻缓存一次 UI 状态，然后假设所有后续会话环境都相同。
 
 一个独立扩展文件通常默认导出工厂函数，接收 `ExtensionAPI`。工厂运行时注册处理器。相应事件到来时，Pi 才执行处理器。两个示例分别演示工具注册与宿主传入扩展工厂。 [工具注册说明](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/extensions.md#L73-L106) · [SDK 内联扩展](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/examples/sdk/06-extensions.ts)
 
@@ -34,6 +89,59 @@
 2. **绑定**　SDK 的 `session.bindExtensions({})` 完成会话侧绑定并发出 `session_start`。没有交互界面时不要假设能弹出确认框。
 3. **分发**　阅读 [emitToolCall](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/extensions/runner.ts#L1262-L1281)。处理器依次执行，遇到 `block` 立即返回。因此，若审计只依赖排在审批之后的 `tool_call`，同样可能漏记录。
 4. **重载和释放**　扩展重新加载后，旧的闭包、旧订阅和旧会话上下文不能继续当作当前实例。需要跨会话保留的状态要单独设计持久化。纯内存计数器适合局部实验。
+
+### 4. 从调用意图到审计终态
+
+| 时刻 | 记录什么 | 能回答什么 |
+| --- | --- | --- |
+| 模型提出意图 | 调用 ID、工具名、目标的安全标识 | 操作从何处发起？ |
+| 宿主作出决策 | 决策、规则版本、原因类别 | 为什么没有继续？ |
+| 工具流程结束 | 是否出错、执行时长、是否有真实写入证据 | 实际发生了什么？ |
+
+假设工具名为 `write`，调用 ID 为 `c1`。如果仪表盘只有一条 `isError: true`，它无法区分参数错误、主动拒绝和磁盘已满。审批日志和运行日志需要用 ID 关联。敏感参数不要直接作为遥测标签。工具持续时间不能替代审批等待时间，因为 `durationMs` 只衡量执行函数本身。
+
+下面是一个被拒事件的裁剪样例。`durationMs` 没有出现，不能私自填成 0。前者表示没有工具执行时长可记录，后者可能意味着一次极快的真实执行。
+
+```jsonl
+{"type":"tool_execution_start","toolName":"write","toolCallId":"c1","args":{"path":"tsconfig.json","content":"{}"}}
+{"type":"tool_execution_end","toolName":"write","toolCallId":"c1","isError":true,"result":{"content":[{"type":"text","text":"未批准修改"}]}}
+```
+
+为了排错，课堂样例显示了合成输入。生产日志要考虑脱敏与访问控制。审计系统通常只需记录安全的目标标识、决策类别和结果摘要，避免把文件内容、终端环境变量或会话凭据复制到另一处长期存储。
+
+### 5. 一次写调用如何经过处理器？
+
+```mermaid
+sequenceDiagram
+    participant A as Agent Loop
+    participant S as AgentSession
+    participant R as ExtensionRunner
+    participant G as 审批扩展
+    participant T as 文件工具
+    A->>S: 参数准备后触发执行前回调
+    S->>R: emitToolCall 传入工具名、调用 ID 和参数
+    R->>G: 等待处理器返回
+    alt 未取得批准
+        G-->>R: block=true
+        R-->>S: 返回阻止决定
+        S-->>A: 不执行工具
+    else 检查通过
+        G-->>R: 无阻止决定
+        R-->>S: 返回处理结果
+        S-->>A: 继续
+        A->>T: execute
+        T-->>A: 工具返回值
+        A->>S: 执行后回调
+        S->>R: emitToolResult
+    end
+    A-->>S: tool_execution_end
+```
+
+把图拆成三个观察点。调度者把已准备的工具参数交给会话。会话将它们映射成带名字和 ID 的事件，等待扩展处理器返回。最后只在允许执行的路径上进入工具后端和执行后钩子。
+
+一个处理器返回空值，含义是它没有阻止该调用。如果前一个处理器已经拒绝，后一个处理器甚至可能没有机会被调用。请在图中分别标出“用户同意”“所有检查完成”“磁盘实际发生变更”的位置。这三个时刻没有任何两个可以自动互换。
+
+### 6. 失败路径的事件数量为什么不同？
 
 ```mermaid
 flowchart TD
@@ -48,7 +156,37 @@ flowchart TD
 
 上图只保留一条正常路径和两条提前返回路径。对照[官方事件顺序](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/extensions.md#L361-L369)，`tool_execution_start` 并不能证明工具函数跑过。`durationMs` 可能为 0，缺失才表示该调用没有运行 `execute`。并发时，执行完成事件可按完成顺序到达，关联调用要使用 `toolCallId`。嵌套工具还可能携带 `parentToolCallId`。
 
-### 3. 动手接入三个扩展
+| 事件 | 正常执行 | 审批阻止 | 工具名不存在 |
+| --- | --- | --- | --- |
+| `tool_execution_start` | 有 | 有 | 有 |
+| `tool_call` | 有 | 有 | 跳过 |
+| 工具的 `execute` | 进入 | 跳过 | 跳过 |
+| `tool_result` | 执行后处理 | 跳过 | 跳过 |
+| `tool_execution_end` | 有 | 有 | 有 |
+
+该表描述普通工具调度。若工具提供进度，执行期间还会出现更新，不能依靠进度条数统计调用次数。用第一节的 c1、c2、c3 推算，单独订阅 `tool_result` 只能看到一个执行后的结果，订阅 `tool_execution_end` 则能看到三项终态。
+
+### 7. 源码精读 · 五处关键跳转
+
+把下列五段源码按顺序连在一起，画出每个函数看到的输入及其返回值被谁使用。
+
+| 阅读点 | 要找的变量或分支 | 本次案例的含义 |
+| --- | --- | --- |
+| [创建工厂实例](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/extensions/loader.ts#L655-L693) | `extension`、API 和 factory | 注册时保存处理器，此时没有用户的写入参数 |
+| [会话侧的执行前回调](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/agent-session.ts#L776-L799) | `toolCall.id`、`args`、`parentToolCallId` | 把内核调用转换成扩展能识别的事件 |
+| [阻止短路](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/extensions/runner.ts#L1262-L1281) | `result.block` | 遇到首个阻止决定即返回，后面的同类处理器未必运行 |
+| [会话侧的执行后回调](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/agent-session.ts#L801-L832) | `content`、`details`、`isError` | 成功进入执行路径后，扩展有机会修改返回内容 |
+| [完成事件与结果消息](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L922-L947) | `durationMs` 和 `toolCallId` | 同一调用的界面事件与历史结果由不同函数构造 |
+
+补充观察 [emitMessageEnd](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/extensions/runner.ts#L1164-L1199)。有的钩子按链式变换工作。若前一个处理器返回修改后的消息，后一个处理器将接收到新版本。此处要求新旧消息角色一致，不能借一次消息修改把用户输入伪装成助手回复。读扩展 API 时，应逐类查明返回约定，避免把同一返回对象套用到所有事件。
+
+**阅读时的三个追问**
+
+1. `emitToolCall` 中遍历的是哪些处理器？把阻止处理器排在审计处理器之前，哪一行改变后者能否被调用？
+2. 运行器收到修改后的结果时，未返回的字段如何保留？为什么不能先把所有结果当成纯文本再处理？
+3. 一个工具内部又调用了另一个工具时，父子调用和用户直接发起的两项独立调用如何区分？先记录 `parentToolCallId`，再对照[嵌套工具调用](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/extensions.md#calling-other-tools)。
+
+### 8. 实验一 · 无交互界面时拒绝写入
 
 将下列内容保存为 `13.mts`，在已安装 SDK 的实验目录运行 `node 13.mts`。预测屏幕上会显示 0、1 还是 2。
 
@@ -123,7 +261,21 @@ try {
 
 **扩展练习**　把 `toolName` 换成 `read`，相应输入改为 `{path: "tsconfig.json"}`。断言 `verdict?.block` 不为真。再分别注入 `durationMs: 0` 和省略 `durationMs` 的结束事件，核实记录能区分“运行极快”和“未执行”。不要在审计记录中输出文件正文、完整参数或认证数据。
 
-### 4. 怎么验证用量统计？
+#### 按程序顺序追踪五个观察点
+
+实验分为五块。每读完一块都写下一条可测试的断言。
+
+1. `gate` 只关心两个工具名。若是 `read`，应返回空，不触发 UI。若是 `write` 且 `ctx.hasUI` 为假，逻辑与短路，确认函数不会调用。
+2. `audit` 只记录结束事件。它用 `??` 检测耗时缺失。把这里错误地改成 `||`，一个真正执行且耗时为 0 的调用会被误标成“未执行”。
+3. `meter` 使用闭包保存用量。观察者只能看到它加载后收到的消息，重载后需要重新确定计数起点。
+4. `loader.reload()` 让加载器发现并实例化扩展。`createAgentSession` 负责把加载结果接入会话。`bindExtensions` 完成绑定与会话启动通知。
+5. `emitToolCall` 是本次实验主动调用的测试入口，它不会自己安排真实文件写入。`emit` 的模拟完成记录必须单独构造。因此在这里看到审计行，并不表示真正试过写磁盘。
+
+**读码任务**　把实验中的 `gate` 放到 [permission-gate.ts](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/examples/extensions/permission-gate.ts) 旁边。找出两个处理器各自保护的工具类型、没有界面时的处理方式以及处理器没有覆盖的写入渠道。不要在真实项目上通过执行破坏性命令验证，使用合成事件即可。
+
+**预期故障**　把 `gate` 暂时从 `extensionFactories` 数组移走。此时 `verdict?.block` 不再为真，测试应当失败。若你的测试只断言“没有发生真实写入”，即使移走审批也可能通过，因为这个实验本来就没有调用写文件函数。这说明模拟边界必须与断言对应。
+
+### 9. 实验二 · 允许读取并核算两条模型消息
 
 先定义计量口径。上面的 `meter` 只统计这一工厂实例看到的助手完成消息中的 `totalTokens`。设两条完成消息分别为 120 和 90，期间展示了 17 次文本增量。计数应该是 210，不受增量次数影响。若把累计使用量放在 `message_update` 中反复相加，会造成重复计费的假象。
 
@@ -131,7 +283,64 @@ try {
 
 **实操题**　给 `meter` 的助手消息处理分支新增独立纯函数。以两次完成、一次非助手消息、两次结束通知为输入，确认总量只增加两次。若希望按次显示，先定义按低层 run 还是会话级任务重置计数，明确自动重试计入哪一边。
 
-### 5. 工程边界与验收
+#### 运行第二组回放
+
+从未改动的 `13.mts` 复制一份 `13b.mts`。在 `function meter` 前一行添加 `let measured = 0`。将这个函数里 `console.log("助手累计", tokens)` 替换为 `measured = tokens`。保留外层的花括号。把下面代码插在 `await session.prompt("/audit-count")` 后、`finally` 之前。运行 `node 13b.mts`。
+
+```typescript
+  const allowRead = await runner.emitToolCall({
+    type: "tool_call", toolName: "read", toolCallId: "c2",
+    input: {path: "tsconfig.json"}
+  })
+  assert.notEqual(allowRead?.block, true)
+  await runner.emit({
+    type: "tool_execution_end", toolCallId: "c2", toolName: "read",
+    result: {content: []}, isError: false, durationMs: 0
+  })
+  assert.equal(records[1], "c2 read false 0")
+
+  for (const totalTokens of [120, 90]) {
+    await runner.emitMessageEnd({
+      type: "message_end",
+      message: {
+        role: "assistant", content: [{type:"text", text:"样例"}],
+        api: "anthropic-messages", provider: "anthropic", model: "fixture",
+        stopReason: "stop", timestamp: Date.now(),
+        usage: {
+          input: totalTokens - 10, output: 10,
+          cacheRead: 0, cacheWrite: 0, totalTokens,
+          cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0}
+        }
+      }
+    })
+  }
+  await runner.emitMessageEnd({
+    type: "message_end", message: {role: "user", content:"继续", timestamp: 1}
+  })
+  await runner.emit({type: "agent_settled", aborted: false})
+  assert.equal(measured, 210)
+  await runner.emit({type: "agent_settled", aborted: false})
+  assert.equal(measured, 210)
+```
+
+**逐项对照**
+
+| 操作 | 审计条目数 | 内部 tokens | 已发布的 measured |
+| --- | ---: | ---: | ---: |
+| 写入被拒并注入收尾 | 1 | 0 | 0 |
+| 读取未被阻止并注入收尾 | 2 | 0 | 0 |
+| 第一条助手消息 | 2 | 120 | 0 |
+| 第二条助手消息 | 2 | 210 | 0 |
+| 一条用户消息 | 2 | 210 | 0 |
+| 连续发出两次会话停止通知 | 2 | 210 | 210 |
+
+控制台依然先打印 `1`，因为命令早于 c2。`assert.equal(measured, 210)` 通过时不会额外打印。在课堂检查中建议明确记录每个断言在哪一行执行，避免把“屏幕显示 1”误读为“所有事件回放结束以后只有一条日志”。
+
+**反例**　把第二条助手用量 90 改成 91。此时最后一个断言应该失败。再恢复 90，把 `e.durationMs ?? "未执行"` 改为 `e.durationMs || "未执行"`。观察失败位置如何移动到第二条工具审计记录。一次仅改变一个变量，两个故障就可以独立定位。
+
+请额外区分两种重复。重复收到停止通知时，重新发布当前计数应保持不变。重复收到同一条助手完成消息时，上面的简单累加器却可能重复计数。若宿主支持回放历史，需要选择去重依据，或每次从权威历史重新核算。仅凭消息文本相同不能证明它们是同一次请求。
+
+### 10. 工程思考 · 拦截操作等于隔离权限吗？
 
 本讲只守住 `edit` 和 `write` 两个工具名。命令执行、其他扩展直接访问文件、外部服务产生的修改都需要独立控制。根据[官方安全模型](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/security.md)，扩展在 Pi 进程内执行，安装陌生扩展前应审核代码。实际敏感工作还需要限制进程权限和可访问资源。
 
@@ -144,17 +353,75 @@ try {
 
 </details>
 
+再分析两个扩展组合的情况。扩展甲批准 `target=ES2022`，扩展乙随后把目标改成另一个值。若审批绑定的是原输入，最终执行对象已经改变。可靠方案需要让被审查的操作与最终执行条件一致，在实际执行点重新核实约束。界面提示可以帮助理解风险，不能替代受控的执行后端。
+
+### 11. 知识地图
+
+```text
+扩展生命周期
+├── 加载时 → 工厂注入 → 注册工具、命令、处理器
+├── 会话开始 → 启动绑定 → 获取本次运行上下文
+├── 调用前 → 校验 → 处理器决策 → 允许或拒绝
+├── 调用后 → 可选结果变换 → 终态审计
+└── 会话收尾 → 汇总用量 → 释放或重载
+```
+
+### 12. 课后练习与答案
+
+1. **基础题**　如果审批扩展未被加载，只有提示词里的“先询问”，测试怎样暴露这个问题？
+2. **调试题**　同一工具完成了两次，两个日志的工具名称相同，怎样判断是否是重复计费？
+3. **架构题**　团队希望所有受保护操作都必须有审批证据。若扩展加载失败应让主程序继续保留写能力吗？
+
+<details>
+<summary>参考答案</summary>
+
+第一题要对没有界面的受保护操作断言显式阻止，不能只验证无异常。第二题要用会话及调用 ID 区分不同执行，再区分模型用量、工具内嵌用量和会话累计值，避免重复统计。第三题应先禁用相应写能力，加载与验证审批策略通过后再开放，同时明确告知用户当前受限状态。需要强隔离时还应从执行环境层落实。
+
+</details>
+
+**综合作业**　设计三列审计报告，输入是 c1、c2、c3 的事件流。输出分别表示“是否进入执行”“是否成功”“失败原因是否可核实”。将 c1 的原因字段移除，确保程序返回“原因未知”，不要擅自猜测为权限不足。
+
+### 13. 源码阅读清单
+
+| 阅读入口 | 验证重点 |
+| --- | --- |
+| [扩展工厂](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/extensions/loader.ts#L655-L693) | 何时拿到 API，何时调用处理器 |
+| [执行前后桥接](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/agent-session.ts#L776-L832) | 内核工具参数怎样映射成扩展事件 |
+| [阻止逻辑](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/extensions/runner.ts#L1262-L1281) | 处理器何时提前返回 |
+| [消息变换](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/extensions/runner.ts#L1164-L1199) | 为什么不能随意改角色 |
+| [会话总量统计](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/agent-session.ts#L4457-L4507) | 哪些用量不能靠助手消息统计还原 |
+
+### 14. 本讲总结
+
+扩展的能力来自运行时为它保留的调用位置。执行前钩子能提出阻止决定，结果钩子能加工已经产生的数据，结束事件适合观测已完成的调用流程。定位实际错误时，把模型意图、审批判断和执行结果关联起来，再核实外部副作用。
+
 **验收**　交付一张钩子顺序图、一次无 UI 拒绝记录和一次成功记录的对照。能区分注入事件测试与真实端到端证据，解释为什么不应使用 `tool_result` 统计所有尝试。
 
-**下一讲**　审批处理的是控制权，评审还需要团队流程和外部事实。接下来把操作指南、模板、MCP 工具与审查员放到合适的位置。
+### 15. 下一讲预告 · 让不同项目复用同一套评审流程
+
+我们可以在写入前拦截操作了，但用户依然需要知道该不该批准。下一讲把统一的提示模板、按需读取的审查步骤、部署平台查询和独立审查组织成一个可以分发的教学包。
+
+---
 
 <a id="lesson-14"></a>
 
 ## 第 14 讲 · Skills、MCP、能力分发与子 Agent
 
-**本讲目标**　能为不同需求选择扩展机制，验证技能按需加载，设计一个只读审查流程。用 15 分钟选择机制、30 分钟读源码、30 分钟技能实验、30 分钟系统设计、15 分钟复盘。
+> **Pi Agent 框架深度解析 · 从极简内核到可扩展 Agent**
+> 第五阶段 · [Pi v1.12.0](https://github.com/earendil-works/pi/tree/v1.12.0/packages) · ★★★★☆ · 120 分钟
 
-### 1. 把一个需求分成五份
+### 0. 导读 · 当“评审通过”缺少证据
+
+编译目标升级申请单里写着「平台检查成功」。你点开记录，发现服务返回的是测试环境的数据，申请修改的却是生产配置。工具成功返回、获取了适用证据、用户批准变更，这三个条件还差了几个？
+
+- [ ] 对一个团队需求，选择模板、技能、工具或扩展，并解释各自承担的部分。
+- [ ] 能通过技能发现与提示生成实验，定位“明明装了却没有用”的原因。
+- [ ] 追踪一次 MCP 查询，判断工具可见性与结果有效性。
+- [ ] 用只读审查员模拟超时、取消和过期报告，整理可核验的资源包。
+
+**时间安排**　需求拆解与总图 15 分钟，接口和源码 30 分钟，技能实验 25 分钟，委派实验 30 分钟，分发与练习 20 分钟。
+
+### 1. 为什么不要把所有流程都塞进一段提示词？
 
 团队要求每次申请改变编译目标时，都查询 TypeScript 声明、读取编译配置、对照部署平台能力，再由独立审查员提出意见。若所有步骤都写进系统提示词，每次无关请求也要携带这些内容。更重要的是，文本很难保证每个动作按规定执行。
 
@@ -166,7 +433,36 @@ try {
 | 查询其他系统中的权威数据 | MCP | 读取部署环境支持矩阵 |
 | 独立开展一次只读审查 | 子 Agent 扩展 | 返回有版本标记的报告 |
 
-### 2. 从模板到技能
+如果将系统拆开来实现，提交者可以修改模板文字而不影响服务鉴权，平台可以更换部署数据库而不必重写技能手册，安全负责人可以更新审批逻辑而无需每个开发者逐份手工修改提示词。拆分的依据是信息来源、变更频率和执行权限。
+
+**判断题**　团队只希望把“请检查目标升级，报告风险”设成一个常用命令。要不要启动外部服务？如果不需要额外事实，模板就足够了。再增加“根据生产发布记录逐条核验”的要求，才需要设计查询与证据验证接口。
+
+### 2. 总体架构 · 一次评审经过哪些边界？
+
+假设仓库允许程序读取 `package.json` 和 `tsconfig.json`，部署环境数据只存在另一套服务中。先画出信息流，再决定每一步放在哪里。
+
+```mermaid
+flowchart TD
+    A[用户选择模板和候选目标] --> B[展开为用户问题]
+    B --> C[按需获取 Skill 评审步骤]
+    C --> D[读取项目文件并保存证据快照]
+    D --> E[本地查表或 MCP 平台查询]
+    E --> F[独立的只读审查任务]
+    F --> G{版本仍匹配且证据充分}
+    G -->|否| H[报告证据缺口或重新取证]
+    G -->|是| I[向用户请求批准]
+    I --> J[获准后由受控工具修改并核对]
+```
+
+模板和技能描述的是应该做的工作。要让“证据不全时禁止写入”成为程序可检查的约束，必须在父任务和实际执行端核实证据与授权。图中的箭头是本课设计的方案，安装一份技能并不会自动生成这些控制逻辑。
+
+**先选最小机制**　把“请检查目标 ES2022”换成模板，一处改动就能复用文字。把分散在团队文档中的兼容性检查顺序换成技能，能按需读取。只有当必须调用某个受控服务、记录结果或阻断执行时，才引入相应工具或扩展。这样安排能降低必需的网络权限与运行成本。
+
+分别为每一条边写下最小交接数据。模板交给模型的是展开后的用户请求，技能告诉模型需要取得哪些证据，工具返回的是结构化查询结果，审查员返回的是附带快照版本和理由的意见。最后只有父任务掌握是否进入实际修改的决策。
+
+### 3. 从一句模板到一份技能手册
+
+#### 3.1 用模板复用问题
 
 在一个专用教学包的 `prompts/review-target.md` 中写下以下内容。文件名决定命令名。
 
@@ -178,6 +474,10 @@ description: 评估 TypeScript 编译目标的变更风险
 ```
 
 输入 `/review-target ES2022` 时，模板把 `$1` 展开成参数，形成用户消息。模板本身没有访问数据库或修改文件的函数。扩展命令与模板重名时需检查处理优先级。参见[模板规则](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/prompt-templates.md)。
+
+将命令展开后的文字抄在纸上。若用户没有传入参数，模板中应如何处理缺失目标？一种做法是将要求写成“候选目标为空时请先询问”，并在真正调用平台服务前由代码验证该参数。模板层的提示只改善交互，不能替代参数检查。
+
+#### 3.2 用技能复用评审方法
 
 再把完整团队流程保存为 `skills/target-review/SKILL.md`。技能目录还能放参考文档、脚本和样例，文件路径建议相对技能目录书写。
 
@@ -197,39 +497,9 @@ description: 评估 TypeScript 编译目标升级时的构建和部署兼容性�
 
 对照 [loadSkillsFromDir](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/skills.ts#L162-L174) 和 [formatSkillsForPrompt](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/skills.ts#L364-L395)。前者发现技能文件，后者将可见技能的名称、描述和位置编成目录。正文按需读取。描述越具体，越容易在正确时机匹配。需要主动指定时可用 `/skill:target-review 评估 ES2022`。若配置 `disable-model-invocation: true`，技能不再参与自动发现提示，仍可显式调用。参阅[技能说明](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/skills.md#understand-how-skills-load)。
 
-### 3. 动手证明提示里只有目录
+有三个层次容易混淆。文件存在只能说明资源被放在某处。目录里能看到技能名称，说明它经过了此处的发现和筛选。只有正文进入运行上下文后，模型才有机会按其中的具体步骤工作。即使拿到了手册，还应检查模型是否真的取得了它要求的证据。
 
-保存为 `14.mts`，执行 `node 14.mts`。将“仅报告证据”用作正文标记，避免用名称测试，因为名称在目录和文件名中都能找到。
-
-```typescript
-import assert from "node:assert/strict"
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises"
-import { join } from "node:path"
-import { tmpdir } from "node:os"
-import { loadSkillsFromDir, formatSkillsForPrompt } from "@earendil-works/pi-coding-agent"
-
-const dir = await mkdtemp(join(tmpdir(), "pi-skills-"))
-const folder = join(dir, "target-review")
-await mkdir(folder)
-const body = [
-  "---", "name: target-review",
-  "description: 评估 TypeScript 编译目标升级的兼容性风险。",
-  "---", "仅报告证据。检查运行环境是否支持新目标。"
-].join("\n")
-await writeFile(join(folder, "SKILL.md"), body)
-const {skills} = loadSkillsFromDir({dir, source: "project"})
-const catalog = formatSkillsForPrompt(skills)
-assert.equal(skills.length, 1)
-assert.match(catalog, /target-review/)
-assert.doesNotMatch(catalog, /仅报告证据/)
-console.log(skills[0].name, "catalog OK")
-```
-
-预期输出 `target-review catalog OK`。本实验验证的是 SDK 的发现与格式化函数，不包含模型对技能的选择。若想验证模型是否读到正文，还须观察读取工具结果或显式调用后展开的消息。
-
-**故障实验**　移除 description 再扫描，检查返回对象中的 `diagnostics` 和 `skills`。对照[缺失描述的测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/test/skills.test.ts#L77)。恢复描述，再把 `disable-model-invocation: true` 放进前置元数据中。此时可发现的技能与对模型可见的目录项数量应出现差异。请分别解释“文件未发现”“已发现但未展示”“已展示但模型未读取”三种状态。
-
-### 4. 给模型新增可执行能力
+### 4. 从本地工具契约开始
 
 设团队有一份固定部署基线，实验数据规定演示环境仅验证过 ES2020。我们先通过自定义工具返回明确的“未知”，再把查询改成外部服务。以下是可嵌入扩展的完整工厂，参数形状由 TypeBox 定义。在本阶段的实验目录执行 `npm install --ignore-scripts --save-exact typebox@1.3.27`，再将下面的工厂保存为 `capability.mts`。
 
@@ -256,7 +526,16 @@ export default function capability(pi: ExtensionAPI) {
 
 `defineTool` 保留 TypeScript 参数推断，`registerTool` 注册定义。模型通过 `content` 获得可见信息，应用可以用 `details` 展示附加信息。如果证据来源也必须让模型引用，应把来源一并写入 `content`。这里只演示查表，不足以判断实际运行环境的兼容性。[官方工具注册说明](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/extensions.md#L73-L106)
 
-### 5. 将外部查询接入 MCP
+**读懂输入与返回**
+
+1. `Type.Object` 定义参数形状。它能表达“目标应当是字符串”，不能自动保证候选值被某个真实平台支持。
+2. `execute` 只查询演示基线，不写业务文件。缺乏证据时返回 `unknown`。若把 unknown 映射为“不支持”，反而会凭空创造一个结论。
+3. `content` 中的 JSON 文本可交给模型。`details` 带有额外的来源信息。若审查员需要引述它，就得同时提供对应的模型可见证据。
+4. 工厂被宿主加载并注册后，才能在相应的工具集合里使用这项能力。单独执行只定义函数的模块不会自动产生检查结果。
+
+**小练习**　把目标分别换成 ES2020、ES2022、es2020。按这里的严格字符串比较，结果分别是 verified、unknown、unknown。真实系统是否允许大小写归一化应由数据契约明确规定。
+
+### 5. 外部事实如何通过 MCP 进入会话？
 
 MCP 规定客户端与外部服务如何发现工具、交换参数和结果。Pi 支持本地 stdio 和可流式传输的 HTTP 连接。若将 `check_target` 移到一个名为 `platform` 的 MCP 服务，就要区分三个问题。
 
@@ -289,7 +568,26 @@ Pi 会以 `mcp__platform__check_target` 这样的名称登记工具。请把第�
 
 **关键差异**　CLI 将 MCP、codemode、工具搜索作为内建扩展加载。SDK 宿主需要选择相应的扩展工厂，装入 `DefaultResourceLoader`，执行 `reload()`，创建会话并 `await session.bindExtensions({})`。连接在会话启动时开始，仍需检查服务就绪与实际工具结果。逐行阅读 [14-codemode-mcp.ts](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/examples/sdk/14-codemode-mcp.ts) 和[暴露策略说明](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/mcp.md#control-tool-exposure)。若服务明明已连接却未直接出现在工具清单里，先检查暴露方式。
 
-### 6. 用子 Agent 扩展组织审查
+#### 追踪一次查询
+
+| 时刻 | 数据形态 | 用户最关心的事 |
+| --- | --- | --- |
+| 发现服务 | 名称、传输方式、信任和认证设置 | 会连接哪个端点？ |
+| 列举能力 | 原工具名与参数描述 | 这项能力可否直接被调用？ |
+| 发起请求 | 目标、平台及版本 | 问的是哪一套部署环境？ |
+| 收到返回 | 状态、证据版本、有效范围 | 查询结果有多新？ |
+| 产生结论 | 可核实事实和仍未确认的条件 | 现在是否有足够依据申请修改？ |
+
+对比这两份教学数据，哪一个能进入下一步？
+
+```jsonl
+{"target":"ES2022","environment":"staging","status":"verified","base":7}
+{"target":"ES2022","environment":"production","status":"unknown","base":7}
+```
+
+若要改的是生产配置，两份都不足以申请自动变更。第一份来自测试环境，第二份尚无结论。仅检查返回码为成功或 `status` 字符串等于 verified 都可能出现错误。
+
+### 6. 一个子任务怎样安全交还结果？
 
 独立审查值得付出的成本是额外模型请求、等待和取消管理。单次静态查表可直接调用工具。如果任务涉及解释配置继承、核对多个部署环境、独立检查编辑者的假设，可以将审查委派给只读取证的子任务。
 
@@ -319,7 +617,146 @@ sequenceDiagram
 
 这些规则是本项目的设计约定。实际隔离还要控制子进程能访问的目录、网络和环境变量。单独设置“只读”角色提示不足以建立系统权限边界。
 
-### 7. 打包与验收
+要区分两个经常被混为一谈的边界。子任务的自然语言输出能够给出建议，宿主仍要检查该输出所依赖的数据版本和执行状态。子进程结束表明计算活动终止，但不能独立证明内部所有模型请求和工具调用都成功。两方面的证据都需要保留。
+
+### 7. 源码精读 · 五个阅读点与三种排错路径
+
+| 操作 | 阅读位置 | 应能解释的现象 |
+| --- | --- | --- |
+| 输入命令 | [参数解析](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/prompt-templates.ts#L25-L66) | 引号怎样把含空格的文本保留为一个参数 |
+| 展开文本 | [模板替换](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/prompt-templates.ts#L90-L125) | 用户看到的 `$1` 如何选出第一个参数 |
+| 发现技能 | [读取技能文件](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/skills.ts#L277-L344) | 哪些字段缺失会让文件无法成为可用技能 |
+| 写入目录 | [拼接技能说明](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/skills.ts#L364-L391) | 为什么有名称和路径却没有正文标记 |
+| 组装提示 | [放入系统指令](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/system-prompt.ts#L187-L210) | 哪些工具与可见性配置会影响目录出现 |
+
+再从扩展边界进入 MCP，观察同一项查询怎样从资源发现走到业务代码。
+
+一次检查跨过服务连接、工具选择、业务结果三道边界。先把“查不到”改写成可观察的问题。
+
+| 症状 | 最小检查 | 下一步 |
+| --- | --- | --- |
+| 服务没有出现在连接列表 | 检查配置路径、信任状态、服务名与是否启用 | 先确认发现了正确配置，再处理启动或认证 |
+| 服务连接成功，工具没有直接出现 | 查服务端工具原名、暴露模式、匹配顺序及是否启用搜索能力 | 对照工具级覆盖和当前 SDK 实例 |
+| 工具出现在清单里，调用超时 | 检查服务是否响应、超时和取消是否向下传递 | 标记未知，停止自动写入，不凭旧缓存给出通过 |
+| 工具调用成功，结果内容不充分 | 检查平台、数据版本、查询目标和证据时间 | 要求补证或重新评审 |
+
+**读码实验**　打开[项目覆盖测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/test/mcp-extension.test.ts#L57-L120)、[工具名匹配测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/test/mcp-extension.test.ts#L237-L263)和[结果转换测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/test/mcp-extension.test.ts#L337-L380)。假设整个服务为 hidden，`check_*` 匹配 deferred，`check_target` 精确配置 direct。预测 `check_target`、`check_region`、`update_target` 的可见性。精确名称优先，所以分别为 direct、deferred、hidden。多个通配模式都匹配时，按照首个匹配项处理。
+
+在手册边上标注你会在哪一层记录诊断信息。加载日志应告诉你资源是否存在，连接日志能解释握手与服务状态，业务报告要包含查询目标和证据来源。不要在同一份日志中无差别打印所有网络请求头和凭据。
+
+### 8. 实验一 · 验证技能目录的实际内容
+
+保存为 `14.mts`，执行 `node 14.mts`。将“仅报告证据”用作正文标记，避免用名称测试，因为名称在目录和文件名中都能找到。
+
+```typescript
+import assert from "node:assert/strict"
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises"
+import { join } from "node:path"
+import { tmpdir } from "node:os"
+import { loadSkillsFromDir, formatSkillsForPrompt } from "@earendil-works/pi-coding-agent"
+
+const dir = await mkdtemp(join(tmpdir(), "pi-skills-"))
+const folder = join(dir, "target-review")
+await mkdir(folder)
+const body = [
+  "---", "name: target-review",
+  "description: 评估 TypeScript 编译目标升级的兼容性风险。",
+  "---", "仅报告证据。检查运行环境是否支持新目标。"
+].join("\n")
+await writeFile(join(folder, "SKILL.md"), body)
+const {skills} = loadSkillsFromDir({dir, source: "project"})
+const catalog = formatSkillsForPrompt(skills)
+assert.equal(skills.length, 1)
+assert.match(catalog, /target-review/)
+assert.doesNotMatch(catalog, /仅报告证据/)
+console.log(skills[0].name, "catalog OK")
+```
+
+预期输出 `target-review catalog OK`。本实验验证的是 SDK 的发现与格式化函数，不包含模型对技能的选择。若想验证模型是否读到正文，还须观察读取工具结果或显式调用后展开的消息。
+
+**故障实验**　移除 description 再扫描，检查返回对象中的 `diagnostics` 和 `skills`。对照[缺失描述的测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/test/skills.test.ts#L77)。恢复描述，再把 `disable-model-invocation: true` 放进前置元数据中。此时可发现的技能与对模型可见的目录项数量应出现差异。请分别解释“文件未发现”“已发现但未展示”“已展示但模型未读取”三种状态。
+
+**实验记录**　依次执行上一节的原样、缺描述和显式调用限定三种配置。在课堂样例目录只有一个技能的前提下，原样应发现 1 个且目录包含名称。缺描述时应跳过。显式调用限定时可发现 1 个但自动选择目录里不显示。不要把 `formatSkillsForPrompt` 的输出误认作最终 Provider 请求。后续变换仍有机会改变请求。
+
+再做一个反向测试：把“仅报告证据”加到 description。原来的 `doesNotMatch` 会失败，即使目录生成逻辑从未加载正文。标记必须在所有其他字段中唯一。这个陷阱与第 10 讲文本替换的歧义来自同一类问题。
+
+#### 从实验解释“技能没生效”
+
+在 `14.mts` 中，先创建独立目录，再写一份合法的前置元数据和一个唯一正文标记。`loadSkillsFromDir` 负责把文件识别为技能。接下来才由 `formatSkillsForPrompt` 判断是否可见并输出目录。最后三个断言检查发现数量、名称和正文标记，分别对应三种假设。
+
+如果只看最后一句 `catalog OK` 很难定位下一次失败。建议在故障实验中依次打印技能的名称数组和诊断类别，最后检查编成的目录内容。若未发现文件，先检查目录和元数据。若已发现但目录中没有，先检查可见性。若模型看到了目录却保持沉默，再看任务描述与技能说明是否匹配。
+
+### 9. 实验二 · 在没有外部服务时验证审查决策
+
+保存为 `14b.mts`，执行 `node 14b.mts`。这个独立的 TypeScript 实验将服务和审查员替换为可控函数。我们测试的是委派边界和父任务决策，没有建立 MCP 连接或启动真实模型进程。`Lookup` 只暴露查询接口。实验中的只读由传入数据和函数行为约定，不能用它隔离不可信代码。
+
+```typescript
+import assert from "node:assert/strict"
+
+type Snapshot = Readonly<{version: number, target: string}>
+type Evidence = "verified" | "unknown"
+type Lookup = (target: string, signal: AbortSignal) => Promise<Evidence>
+const source: Snapshot = Object.freeze({version: 7, target: "ES2022"})
+
+async function reviewer(base: Snapshot, lookup: Lookup, signal: AbortSignal) {
+  signal.throwIfAborted()
+  const status = await lookup(base.target, signal)
+  signal.throwIfAborted()
+  return {base: base.version, target: base.target, status}
+}
+async function decide(now: () => number, lookup: Lookup, signal: AbortSignal) {
+  try {
+    const result = await reviewer(source, lookup, signal)
+    if (result.base !== now()) return "stale"
+    return result.status === "verified" ? "ask-human" : "unknown"
+  } catch {
+    return signal.aborted && signal.reason?.name !== "TimeoutError"
+      ? "cancelled" : "unknown"
+  }
+}
+
+const verified: Lookup = async () => "verified"
+const idle = new AbortController().signal
+assert.equal(await decide(() => 7, verified, idle), "ask-human")
+assert.equal(await decide(() => 8, verified, idle), "stale")
+assert.equal(await decide(() => 7, async () => "unknown", idle), "unknown")
+const slow: Lookup = (_target, signal) => new Promise((resolve, reject) => {
+  const timer = setTimeout(() => resolve("verified"), 500)
+  signal.addEventListener("abort", () => {
+    clearTimeout(timer)
+    reject(signal.reason)
+  }, {once: true})
+})
+assert.equal(await decide(() => 7, slow, AbortSignal.timeout(10)), "unknown")
+assert.equal(await decide(() => 7, verified, AbortSignal.abort()), "cancelled")
+console.log("5 cases OK")
+```
+
+成功时输出 `5 cases OK`。建议按以下顺序单步分析。
+
+1. 快照固定候选值和版本 v7。真实系统中版本应绑定内容、环境和待批准动作。此处只对比一个单调版本号。
+2. `reviewer` 在调用前和结果返回后都检查中止信号。即使慢服务迟到时仍交回结果，也需要检查该工作是否已失效。
+3. `now` 被设计成函数，在收到报告后才读取当前版本。若在请求前就把数字保存下来，审查过程中发生的变化将无法观察。
+4. `slow` 支持配合取消。10 毫秒超时先于 500 毫秒的模拟结果，监听器会清除定时器并拒绝本次等待。仅仅把信号传给忽略信号的后端并不能让它停止。
+5. 只有有效证据会产生 `ask-human`，即请求独立审批。即使处于这一状态，父任务也没有写入。审批结束后、实际操作前还应再次核对版本。
+
+**故障注入**　临时删除版本比较，第二个断言应失败。恢复后把服务超时分支从 unknown 改成 ask-human，第四个断言会暴露错误。最后给结果补充环境字段，将上面的 staging 与 production 两份回放数据加入测试，要求环境不同一律重新取证。
+
+**真实部署还缺什么**　这个示例没有处理网络认证、子进程退出码、部分日志、后端不配合取消或工作进程资源回收。可对照[子任务失败与取消测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/test/subagent-extension.test.ts#L296-L408)，列出如何回收排队任务和在途任务，分别检查父任务最终状态。
+
+先在纸上记录如下判定结果，再与五个断言逐一核对。当前实验把提示人工审批作为最远一步，没有提供执行写入的函数。
+
+| 输入变化 | 预期决策 | 核心原因 |
+| --- | --- | --- |
+| v7 对应 v7，有证据 | `ask-human` | 仍需取得独立授权 |
+| 当前已到 v8 | `stale` | 旧证据不能描述新候选 |
+| 查询返回未知 | `unknown` | 没有通过依据 |
+| 查询超时 | `unknown` | 没有拿到可用结论 |
+| 审查已中止 | `cancelled` | 主动终止，不再等待 |
+
+进一步考虑，若查询超时和服务返回未知都合并成同一类业务决策，运维侧还需要什么？可在内部记录区分 `timeout` 与 `evidence_missing`，保留适当的重试判断，但不要因为查询失败自动授予修改权。
+
+### 10. 工程思考 · 从一堆资源到可分发的包
 
 把资源收拢为一个本地教学包。可用约定目录，也可在包的 `package.json` 内通过 `pi` 字段显式列出资源。对照[官方打包格式](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/packages.md#create-a-package)。团队密钥和实际服务配置留在各自环境中。
 
@@ -333,7 +770,32 @@ target-review-kit/
 └── prompts/review-target.md
 ```
 
-**动手任务**　将第 13 讲的 `gate` 单独导出为 `gate.ts` 的默认工厂，将本讲的 `capability.mts` 另存为 `extensions/capability.ts`，放好模板和技能。不要把第 13 讲的临时目录创建和模拟事件注入代码打包进去。检查目录发现结果和工具名；在独立环境用允许、拒绝、未知三种结果回放。若切换到 MCP 后端，避免同时提供两套同名但来源不同的检查结果。
+建议在独立的 `target-review-kit` 目录使用以下完整 `package.json`。资源路径相对于这个包的根目录。`private` 避免教学包被意外发布。这里声明 Pi 提供的宿主依赖，实际课堂环境仍使用固定版本。宿主提供的模块与独立 Node.js 实验安装的模块需要分开理解，详见[依赖约定](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/packages.md#declare-dependencies)。
+
+```json
+{
+  "name": "target-review-kit",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "keywords": ["pi-package"],
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": ["./extensions/gate.ts", "./extensions/capability.ts"],
+    "skills": ["./skills"],
+    "prompts": ["./prompts"]
+  }
+}
+```
+
+`gate.ts` 还需保留 `import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"`。将 `function gate` 改为 `export default function gate`。如果复制代码后忘记默认导出，扩展可能无法作为工厂加载。启动后应检查资源加载诊断。模板命令、技能目录和检查工具都应分别核实。
+
+打包时可以先在教学目录执行 `npm pack --dry-run --ignore-scripts` 检查文件列表，不要执行发布。清单应包含上述扩展、模板和技能，不应包含真实会话、令牌或个人配置。该命令只能验证包中有哪些文件，不能证明宿主已经成功加载它们。
+
+**动手任务**　将第 13 讲的 `gate` 单独导出为 `gate.ts` 的默认工厂，将本讲的 `capability.mts` 另存为 `extensions/capability.ts`，放好模板和技能。不要把第 13 讲的临时目录创建和模拟事件注入代码打包进去。检查目录发现结果和工具名。在独立环境用允许、拒绝、未知三种结果回放。若切换到 MCP 后端，避免同时提供两套同名但来源不同的检查结果。
 
 <details>
 <summary>复盘题 · 为什么“已注册”“模型知道”“模型调用成功”“有权写入”不能互相替代？</summary>
@@ -342,9 +804,53 @@ target-review-kit/
 
 </details>
 
+**验收次序**　先检查文件列表，再检查宿主能否发现三类资源。第三步在无真实副作用的环境里核对允许和拒绝。第四步尝试缺失描述或服务不可用等故障。最后说明已有测试离实际生产部署还差哪些条件。技能文件被打包成功不证明扩展已经执行，扩展可以执行也不保证平台数据仍然有效。
+
+### 11. 知识地图
+
+```text
+复用文字 → 模板展开 → 用户消息
+复用流程 → 技能发现 → 目录提示 → 按需读取
+复用能力 → 本地工具 / MCP 工具 → 参数、结果和错误契约
+委派审查 → 只读快照 → 超时或结果 → 版本与环境复核
+分发 → 清单 → 资源发现 → 启动诊断 → 逐项验收
+```
+
+### 12. 课后练习与答案
+
+1. **基础题**　模板展开后模型仍未阅读评审手册。应看模板替换、技能目录还是工具读取事件？
+2. **诊断题**　在 CLI 能查询平台，自己写的 SDK 中却看不到服务。写出三步最小排查路径。
+3. **设计题**　如何避免过期审查意见在等待用户确认时触发修改？
+
+<details>
+<summary>参考答案</summary>
+
+按顺序检查展开后的用户请求、目录可见性、正文读取或显式技能调用。SDK 排查先确认工厂已注册且加载器执行了 reload，再确认 bindExtensions 触发了会话启动，最后查服务就绪、工具暴露方式和筛选规则。审查结果和人工批准都应绑定具体版本、环境与候选变更，在实际写入时执行条件检查。版本已变就重新取证，不复用旧批准。
+
+</details>
+
+**架构作业**　给你的教学包增加“仅查看报告”和“申请修改”两条路径。前者只需要读取能力。后者必须核对快照、环境、候选值和用户批准。画出每条路径能触发哪些外部副作用，并为未配置平台服务、审查报告晚到以及用户关闭确认框三个场景指定预期结果。
+
+### 13. 源码阅读清单
+
+| 阅读入口 | 问题 |
+| --- | --- |
+| [模板解析](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/prompt-templates.ts#L90-L125) | 位置参数何时进入用户输入？ |
+| [技能目录生成](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/skills.ts#L364-L395) | 哪些字段自动展示给模型？ |
+| [SDK 的 MCP 装配](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/examples/sdk/14-codemode-mcp.ts) | 工厂加载与会话绑定各负责什么？ |
+| [服务暴露策略测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/test/mcp-extension.test.ts#L237-L263) | 精确匹配和通配模式谁优先？ |
+| [子进程生命周期](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/test/subagent-extension.test.ts#L248-L306) | 收到助手消息和进程完成差在哪里？ |
+| [包依赖约定](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/packages.md#declare-dependencies) | 哪些依赖由宿主提供？ |
+
+### 14. 本讲总结与阶段验收
+
+模板复用输入，技能复用方法，工具获得外部事实，扩展处理决策和生命周期。独立审查员能够组织额外证据，却不意味着授权转移。父任务仍负责核实版本、环境与审批。只有把发现、执行、证据和权限分开检查，用户才能知道一份报告所支持的结论有多大范围。
+
 **阶段交付**　提交一份包括技能、模板、审批和检查工具的包结构图，一份已知、未知、过期和取消的决策表，以及审计片段。说明哪些结论由真实 SDK 验证，哪些只在教学数据或纸面演练中成立。
 
-**下一阶段**　现在有了运行机制、会话与扩展，接下来把这些事件转化成操作者能理解的终端反馈，并在毕业项目中验证完整工作流。
+### 15. 下一讲预告 · 用终端呈现不确定性
+
+第 15 讲先用文件读取演示如何显示进度和取消。随着文本增量到达，我们会逐帧检查组件怎样更新。学完再回到评审流程，思考如何让用户区分“正在等待平台”“平台未知”和“等待批准”。
 
 ---
 
