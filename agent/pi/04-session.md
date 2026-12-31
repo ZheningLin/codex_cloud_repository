@@ -4,9 +4,7 @@
 
 本阶段贯穿同一个小项目。`package.json` 声明 TypeScript 5.8.3，`tsconfig.json` 指定 ES2020。你要先解释两者的区别，再评估能否把编译目标改为 ES2022。所有写入都限定在教学数据中，未经确认不修改真实项目。
 
-本阶段把样例项目的编译目标设回 `ES2020`，用来演练升级至 `ES2022`。
-
-**实验准备**　使用 Node.js 22.19+。在独立空目录执行一次以下命令，已有对应依赖可跳过。将每讲的完整代码保存为同目录下指定的 `.mts` 文件。安装需要访问 npm，四个必修实验都无需模型密钥。第 09 讲只创建会话，第 10 讲只改内存字符串，第 11 讲手工提供摘要，第 12 讲在新建的临时目录写入样例日志。
+**实验准备**　使用 Node.js 22.19+。在独立空目录执行一次以下命令，已有对应依赖可跳过。将每讲的完整代码保存为同目录下指定的 `.mts` 文件。安装需要访问 npm，四讲的必修实验都无需模型密钥。第 09 讲只创建会话，第 10 讲只改内存字符串，第 11 讲手工提供摘要，第 12 讲在新建的临时目录写入样例日志。
 
 ```bash
 npm init -y
@@ -22,24 +20,47 @@ npm install --ignore-scripts --save-exact @earendil-works/pi-coding-agent@1.12.0
 
 <a id="lesson-09"></a>
 
-## 第 09 讲 · AgentSession 与应用层编排
+# 第 09 讲：AgentSession 与应用层编排
 
-> **Pi Agent 框架深度解析 · 从极简内核到可扩展 Agent**
-> 第四阶段 · [Pi v1.12.0](https://github.com/earendil-works/pi/tree/v1.12.0/packages) · ★★★★☆ · 120 分钟
+> **课程名称**：《Pi Agent 框架深度解析：从极简内核到可扩展 Agent》  
+> **课程阶段**：第四阶段 · 把运行时组装成编程助手  
+> **源码版本**：[Pi v1.12.0](https://github.com/earendil-works/pi/tree/v1.12.0)  
+> **预计学习时间**：120 分钟  
+> **难度等级**：★★★★☆
 
-### 0. 导读 · 点击一次检查，为什么出现两次结束通知？
+---
+
+## 0. 本讲导读
+
+**点击一次检查，为什么出现两次结束通知？**
 
 假设你把 Pi 嵌入编辑器。用户刚收到「正在检查 TypeScript」，界面就停止转圈，两秒后答案才出现。这两秒里发生了什么？要定位这个错误，先把视线从模型调用移到负责整个会话的对象。
 
-**学习目标**
+### 0.1 学习目标
+
+完成本讲后，你应该能够独立完成以下任务。
 
 - [ ] 选出适合终端、独立进程和编辑器插件的接入方式。
 - [ ] 把模型、工具、历史和监听器分别放到正确的生命周期里。
 - [ ] 分清一次底层运行结束、会话停止和业务成功，并通过两个 SDK 实验验证装配结果。
+- [ ] 能在工厂里定位一条历史消息的来源，预测切换管理器后的内容。
+- [ ] 能把一次提交拆成预处理、启动、自动恢复和收尾。
+- [ ] 能为项目切换画出旧订阅与新订阅的交接时序。
 
-**时间安排**　需求与入口 15 分钟，架构和源码 35 分钟，两组实验 45 分钟，排错和复盘 25 分钟。真实模型请求为选做。
+### 0.2 本讲学习路线
 
-### 1. 给“检查 TypeScript”定义一份完成契约
+| 环节 | 内容 | 时间 |
+|---|---|---:|
+| 第一部分 | 需求与完成条件 | 10 min |
+| 第二部分 | CLI、SDK 与 RPC | 15 min |
+| 第三部分 | 资源装配和作用域 | 15 min |
+| 第四部分 | 请求生命周期与重试事件 | 15 min |
+| 第五部分 | SDK 工厂及运行控制 | 25 min |
+| 第六部分 | 离线实验、故障推演与复盘 | 40 min |
+
+---
+
+# 1. 给“检查 TypeScript”定义一份完成契约
 
 用户选中了项目 A。面板应读取 A 的 `package.json`，展示 TypeScript 的声明值，并保留读过哪个文件的证据。执行期间用户可以取消，模型临时不可用时允许按照配置恢复。即使工具返回了 `5.8.3`，如果它读的是编辑器自己的依赖清单，结果仍然不符合要求。
 
@@ -53,7 +74,9 @@ npm install --ignore-scripts --save-exact @earendil-works/pi-coding-agent@1.12.0
 
 从这张表出发，应用至少需要知道当前项目是谁、运行到哪一步、最终收到了什么。单独保存最后一段回复无法处理取消、恢复或项目切换。
 
-### 2. 三种宿主怎样传递相同的问题？
+---
+
+# 2. 三种宿主怎样传递相同的问题？
 
 假设用户既要在本地手工检查项目，也要在编辑器中查看进度和取消任务。如何决定用哪种入口？
 
@@ -70,11 +93,13 @@ npm install --ignore-scripts --save-exact @earendil-works/pi-coding-agent@1.12.0
 
 这里省略了命令返回数据。第一条仅表明读取状态的命令成功。第二条说明本次活动已经停止，且以中止告终。如果编辑器只在一个项目里工作，此时可以解除等待，但界面应显示「已取消」。若用户刚从项目 A 切到 B，先核对事件属于哪个会话，否则 A 的迟到通知可能错误解锁 B。
 
-#### 换一种接入方式，哪些东西保留？
+### 换一种接入方式，哪些东西保留？
 
 工具定义、会话历史、模型配置仍然存在。变化的是传输边界。命令行需要区分标准输出与诊断输出，RPC 需要解析逐行记录，SDK 可直接持有 TypeScript 对象。若已有 Node.js 应用只想展示工具执行进度，先试 SDK 能省掉一层进程通信。若需要在另一种语言里管理隔离进程，就要处理进程退出和协议断连。
 
-### 3. 总体架构 · 找到会话对象的上下游
+---
+
+# 3. 总体架构 · 找到会话对象的上下游
 
 ```mermaid
 flowchart TB
@@ -91,7 +116,9 @@ flowchart TB
 
 顺着图读两次。第一次沿实线走，定位宿主如何将工作交给内核。第二次沿事件方向走，观察已完成的消息和进度如何回到界面。这里最容易犯的错误是把工具事件和会话持久化当成同一条流。例如一条流式文本可以产生几十个增量事件，但最终只需保存一条完整的助手消息。
 
-### 4. 把资源寿命和界面寿命分开
+---
+
+# 4. 把资源寿命和界面寿命分开
 
 | 实例或资源 | 谁持有 | 何时更新或释放 |
 | --- | --- | --- |
@@ -105,7 +132,27 @@ flowchart TB
 
 还有一种常见故障。切换项目后复用了上一项目缓存的最后答案。可让每个订阅回调携带创建时的项目标识和会话标识，只有两者仍对应当前视图时才更新界面。即使旧项目在后台正常完成，它也不能改写当前面板。
 
-### 5. 一次请求的生命周期
+---
+
+# 5. 理解会话的五个状态量
+
+| 观察量 | 样例值 | 改变它的动作 |
+|---|---|---|
+| 项目目录 | `/demo/A` | 切换宿主工作区，重新装配 |
+| 活动路径 | 只有“先评估，只读” | 在管理器追加消息或切换叶节点 |
+| 可用工具 | `["read"]` | 会话初始化、重新选择工具 |
+| 运行状态 | 空闲、准备中、运行或等待恢复 | 提交、中止、自动继续 |
+| 展示订阅 | 项目服务与一个面板各 1 个 | 打开面板、关闭面板、替换会话 |
+
+这些观察量有不同的变化频率。比如只关闭一个面板，订阅数从 2 变为 1。运行可能仍在继续，工具与历史也没有理由改变。如果面板的清理函数同时中止了项目服务持有的会话，另一个观察者会在没有发出取消命令的情况下丢失结果。
+
+把这个错误变成一个回归测试。先记录项目服务接到的事件数，关闭面板，再让服务接收一条工具结束通知。正确表现是服务计数增加，已关闭面板计数不再增加。打开新面板时主动读取快照，再订阅后续变化。如果采用先读再订阅，两个操作之间可能丢事件。宿主可先安装订阅，按递增序号合并快照和后续增量。
+
+---
+
+# 6. 一次请求的生命周期
+
+## 6.1 完整时序图
 
 ```mermaid
 sequenceDiagram
@@ -123,6 +170,8 @@ sequenceDiagram
     H->>H: 核对错误、工具结果与业务证据
 ```
 
+## 6.2 从首次提交到会话停止
+
 把这条路径展开成五个观察时刻。
 
 1. **提交前**。宿主选择 `cwd` 与管理器，建立订阅，显示当前项目。UI 提前禁用重复提交不等于运行时可以省掉状态检查。
@@ -131,7 +180,29 @@ sequenceDiagram
 4. **会话后处理**。根据错误类别、重试条件和中止标识决定能否继续。新的底层运行可能调用工具，也可能再次失败。
 5. **停止后**。收尾通知让宿主结束等待。宿主再根据取消标志、错误及文件证据给出最终业务状态。
 
-### 6. 用四条记录回放一次界面故障
+---
+
+## 6.3 逐步核对输入和输出
+
+在项目 A 中，用户点击一次检查。宿主分配本地请求标识 `panel-17`。这是教学应用的字段，不能假定 Pi 会把它复制到所有事件里。
+
+| 时刻 | 数据 | 谁对下一步负责 |
+|---|---|---|
+| T0 | `{cwd:"/demo/A", tools:["read"]}` | 工厂建立会话，宿主安装监听 |
+| T1 | `"请查 TypeScript 声明值"` | 预处理后得到用户消息 |
+| T2 | 第一次模型请求返回可重试错误 | 会话检查策略，面板展示重试进度 |
+| T3 | 新运行中的工具调用 `r1` 指向 `package.json` | 工具根据已装配的目录解析路径 |
+| T4 | `r1` 返回的片段含 `"typescript":"5.8.3"` | 下一次模型请求使用工具证据 |
+| T5 | 助手回答“声明值为 5.8.3” | 应用保留回答、证据与项目身份 |
+| T6 | 会话停止且没有中止 | 在当前项目仍是 A 时展示结论 |
+
+这个例子有一次按钮提交、两次底层运行、三次模型请求和一次工具执行。若统计面板用模型请求数当作用户点击量，就会多算两次。
+
+---
+
+# 7. 从事件系统观察一次界面故障
+
+## 7.1 哪条事件让按钮过早恢复？
 
 下列记录是经过裁剪的教学轨迹。假设宿主收到事件后只读取 `type`，在任何 `agent_end` 到来时把“完成”写进页面。
 
@@ -146,11 +217,61 @@ sequenceDiagram
 
 **再做一个反例**　如果认证检查在运行开始前就抛错，你可能根本看不到 `agent_start`。在宿主中应同时处理 `prompt` 的异常分支。只等待一个永远不会到达的结束事件，会造成相反的故障，按钮一直不能再次点击。
 
-### 7. 源码精读 · 从工厂到会话运行
+## 7.2 把重试时间线补完整
 
-#### 阅读点一和二 · 谁决定历史与模型？
+```text
+agent_start
+  … 第一次模型请求失败 …
+agent_end (willRetry = true)
+  auto_retry_start
+  … 等待恢复 …
+agent_start
+  … 收到一条包含 r1 调用的非错误助手消息 …
+  auto_retry_end (success = true)
+  … r1 开始，r1 返回，助手给出最终答案 …
+agent_end
+agent_settled
+```
 
-打开 [sdk.ts 的工厂入口](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/sdk.ts#L192-L211)。先忽略各个默认值，只追 `cwd`、`agentDir`、`sessionManager` 三个变量。
+这是筛选后的成功恢复轨迹。对照[成功响应触发的重试收尾](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/agent-session.ts#L1297-L1306)，成功恢复时，重试结束事件在下一次运行开始后发出，这时工具还可能没有执行。等待期取消时不要预填“下一次必定成功”。若运行根本没有启动，例如一个扩展命令直接处理了输入，就需要由命令路径结束等待。
+
+---
+
+# 8. 源码精读：沿着一条主线阅读
+
+从工厂中找到工作目录，把一条旧的“只读”消息追到 Agent，再沿一次提交寻找能触发第二次运行的判断。每次只追一个变量，先别展开所有配置。
+
+以下代码节选自对应链接的 v1.12.0 源码，统一了缩进。`// …` 表示中间省略的行。片段依赖所在函数的局部变量，请在源文件中对照阅读。
+
+---
+
+## 8.1 阅读点一：相对路径到底以哪个目录为准？
+
+源码：[`sdk.ts` · 第 193–212 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/sdk.ts#L193-L212)
+
+打开编辑器后，进程可能运行在 `/host`。用户选择了目录 `/demo/A`。在这一段代码里标记三个可能产生工作目录的表达式。
+
+```typescript
+const cwd = resolvePath(options.cwd ?? options.sessionManager?.getCwd() ?? process.cwd());
+const agentDir = options.agentDir ? resolvePath(options.agentDir) : getDefaultAgentDir();
+let resourceLoader = options.resourceLoader;
+// …
+const settingsManager = options.settingsManager ?? SettingsManager.create(cwd, agentDir);
+const sessionManager = options.sessionManager ?? SessionManager.create(cwd, getDefaultSessionDir(cwd, agentDir));
+// …
+const existingSession = sessionManager.buildSessionContext();
+const hasExistingSession = existingSession.messages.length > 0;
+```
+
+### 顺着空值合并运算符求值
+
+1. 宿主传入 `options.cwd = "/demo/A"` 时，优先采用这个值。
+2. 省略它而管理器返回 `/demo/B` 时，使用管理器的工作目录。
+3. 两者均未提供时，才退到 `process.cwd()`。随后用相应的管理器重建上下文。
+
+**观察问题**　显式传 A 的目录，同时传入 B 的旧管理器，历史是否自动切成 A？
+
+**解读**　这里没有按新目录重建传入的管理器。旧管理器仍可带来 B 的消息。宿主应在进入工厂前确认管理器与项目匹配。下面这张表可以帮助区分三类容易混淆的故障。
 
 | 变量 | 解决的问题 | 传错后的症状 |
 | --- | --- | --- |
@@ -158,31 +279,173 @@ sequenceDiagram
 | `agentDir` | 选择 Pi 用户级配置所在目录 | 发现意料之外的设置或凭据配置 |
 | `sessionManager` | 选择历史和当前叶节点 | 新任务看到了旧项目的消息 |
 
-在 [创建 Agent 和 AgentSession 的代码](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/sdk.ts#L396-L467) 中，找出 `existingSession.messages`、`streamFn` 和 `new AgentSession`。第一项来自管理器重建的会话上下文，第二项把实际的模型通信注入内核，第三项把内核与资源管理器等组合起来。此处初始化的 `tools: []` 只是一个中间状态。最终工具集合要看会话装配后的 `getActiveToolNames()`。
+---
 
-继续读 [模型选择](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/sdk.ts#L211-L240)。模型可以由宿主显式传递。否则工厂会结合已恢复的会话与默认配置寻找合适的模型。跟踪 `modelFallbackMessage`，思考“会话创建成功”与“已经可以向一个可用模型发起请求”的差别。
+## 8.2 阅读点二：旧消息如何进入新的 Agent？
 
-#### 阅读点三 · 选择工具
+源码：[`sdk.ts` · 第 396–465 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/sdk.ts#L396-L465)
 
-**工具是怎样被选中的？** 看 [sdk.ts 的名称过滤](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/sdk.ts#L274-L286)。设默认集合有 read、bash、edit、write，宿主传入 `tools: ["read", "ls"]` 再传入 `excludeTools: ["ls"]`。按普通名称选择后剩 read 和 ls，排除后只剩 read。若改传 `["+ls"]`，它表示在默认集合上增加工具，有可能保留写入能力。加减修饰符和普通名单不能混用。启动后记得验证激活集合。
+先把 `existingSession.messages` 想成只含一句“先评估，只读”的数组，再分别圈出运行内核和应用会话接收的参数。
 
-#### 阅读点四 · 防止并发启动
+```typescript
+const agent = new Agent({
+    initialState: {
+        systemPrompt: "",
+        model,
+        thinkingLevel,
+        tools: [],
+        messages: existingSession.messages,
+    },
+    convertToLlm: convertToLlmWithBlockImages,
+    streamFn: async (model, context, options) => {
+        const requestOptions = buildRequestOptions(options);
+// …
+const session = new AgentSession({
+    agent,
+    sessionManager,
+    settingsManager,
+    cwd,
+    scopedModels: options.scopedModels,
+    resourceLoader,
+// …
+initialActiveToolNames,
+// …
+});
+```
 
-最后看 [prompt 的前置检查](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/agent-session.ts#L2280-L2310) 和 [会话的运行与收尾](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/agent-session.ts#L2037-L2082)。把下面三段用笔连起来。
+### 分开看内核初始化和会话装配
 
-1. `_preparePrompt` 会处理输入。扩展已经消费输入时，这条输入不一定会触发模型。
-2. 模型与认证检查之间存在 `await`。等待期间另一个输入可能已经开始运行，所以这里再次检查 `isStreaming`。正在运行时，需要明确选择 steering 或 follow-up，否则输入可能被拒绝。
-3. `_startRun` 交给 `agent.prompt`，在满足后续条件时调用 `agent.continue()`。收尾会发出 `agent_settled`。该事件说明没有自动后续工作，业务是否成功还要结合中止、错误和检查结果。
+第一步，`initialState.messages` 接收刚才重建的消息。第二步，`convertToLlm` 和 `streamFn` 决定怎样准备并发送模型请求。第三步，外层 `AgentSession` 接到 `agent` 和配置、资源、初始工具名单，完成面向应用的装配。
 
-**读码问题**　为什么不能只在进入函数时判断一次空闲？想象请求 A 在等待认证，请求 B 先完成认证并启动。此时 A 恢复执行，进入函数时观察到的空闲状态已经过期。这是异步代码中的时序问题，即使没有两个操作系统线程，也会发生。可对照[并发提交测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/test/agent-session-concurrent.test.ts)。
+**观察问题**　调试器中看到 `tools: []`，是否说明调用方传入的 `read` 被忽略？
 
-#### 阅读点五 · 错误恢复与继续
+**解读**　这个断点位于内核初始化。继续到 `initialActiveToolNames`，等工厂返回后再检查 `session.getActiveToolNames()`。如果后者仍为空，再去追工具筛选。另一个常见误判是把内核对象构造成功等同于模型可用。
 
-**运行结束后为什么还会继续？** 看 [会话的后处理](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/agent-session.ts#L2143-L2185)。检查取消请求，取出最近助手消息，判断错误可否重试，必要时检查压缩恢复。返回的布尔值影响外层是否调用 `agent.continue()`。
+[模型选择](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/sdk.ts#L211-L240)。模型可以由宿主显式传递。否则工厂会结合已恢复的会话与默认配置寻找合适的模型。跟踪 `modelFallbackMessage`，思考“会话创建成功”与“已经可以向一个可用模型发起请求”的差别。
+
+---
+
+## 8.3 阅读点三：名单如何变成激活集合？
+
+源码：[`sdk.ts` · 第 271–285 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/sdk.ts#L271-L285)
+
+先把 `selectedToolNames`、`allowedToolNames` 和 `initialActiveToolNames` 写成三列。它们分别涉及名称选择、允许范围和初始激活结果。
+
+```typescript
+const toolListError = options.tools ? getToolListError(options.tools) : undefined;
+if (toolListError) throw new Error(`Invalid tools option: ${toolListError}`);
+const defaultToolNames = options.noTools ? [] : (settingsManager.getDefaultTools() ?? DEFAULT_TOOL_NAMES);
+// A `tools` list of only `+name`/`-name` entries changes the default selection instead of
+// replacing it, like the `defaultTools` setting.
+const toolModifiers = options.tools?.some(isToolModifier) ? options.tools : undefined;
+const selectedToolNames = toolModifiers ? applyToolModifiers(defaultToolNames, toolModifiers) : options.tools;
+const allowedToolNames = toolModifiers
+    ? options.noTools === "all"
+        ? selectedToolNames
+        : undefined
+    : (options.tools ?? (options.noTools === "all" ? [] : undefined));
+const excludedToolNames = options.excludeTools;
+const isExcludedTool = excludedToolNames ? createToolNameMatcher(excludedToolNames) : undefined;
+const initialActiveToolNames = (selectedToolNames ?? defaultToolNames).filter((name) => !isExcludedTool?.(name));
+```
+
+逐个代入 `options.tools = ["read","ls"]` 和 `excludeTools = ["ls"]`。合法性检查通过，无修饰符，选中与允许的普通名单都是两个名称。排除匹配器仅命中 `ls`，最后留下 `read`。
+
+**观察问题**　为了只读而传 `["+ls"]`，结果安全吗？
+
+**解读**　先看 `toolModifiers` 是否有值。修饰符会在默认集合上做增减，不能假设默认工具是空的。
+
+看 [sdk.ts 的名称过滤](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/sdk.ts#L274-L286)。设默认集合有 read、bash、edit、write，宿主传入 `tools: ["read", "ls"]` 再传入 `excludeTools: ["ls"]`。按普通名称选择后剩 read 和 ls，排除后只剩 read。若改传 `["+ls"]`，它表示在默认集合上增加工具，有可能保留写入能力。加减修饰符和普通名单不能混用。启动后记得验证激活集合。
+
+---
+
+## 8.4 阅读点四：为什么检查两次运行状态？
+
+源码：[`agent-session.ts` · 第 2286–2307 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/agent-session.ts#L2286-L2307)
+
+沿请求 A 的执行路径读一遍，再在认证等待点插入请求 B。
+
+```typescript
+    prepared = await this._preparePrompt(text, options);
+    if (!prepared) return;
+    // A prompt sent while a run streams is queued into it, without requiring a model and auth.
+    if (this.isStreaming) {
+        await this._queuePrompt(prepared.text, prepared.images, options);
+        return;
+    }
+    await this._validateModelAndAuth();
+} finally {
+    this._promptPreflightCount--;
+}
+// …
+if (this.isStreaming) {
+    await this._queuePrompt(prepared.text, prepared.images, options);
+    return;
+}
+await this._startRun({ messageType: "user", prompt: prepared.text, images: prepared.images }, () =>
+    preflightResult?.("started"),
+);
+```
+
+| 时刻 | 请求 A | 请求 B |
+|---|---|---|
+| ① | 准备完文本，第一次检查为空闲 | 尚未提交 |
+| ② | 等待认证 | 快速通过认证，进入 `_startRun` |
+| ③ | 恢复执行，再次检查为忙碌 | 正在运行 |
+
+**观察问题**　去掉第二次检查，哪一步丢失了保护？
+
+**解读**　③ 将错误地进入新运行的准备过程。保留检查时转入 `_queuePrompt`，按调用方策略排队或报告缺少策略。若 `prepared` 为空则直接返回，此次提交根本不会走到认证。
+
+为什么不能只在进入函数时判断一次空闲？想象请求 A 在等待认证，请求 B 先完成认证并启动。此时 A 恢复执行，进入函数时观察到的空闲状态已经过期。这是异步代码中的时序问题，即使没有两个操作系统线程，也会发生。可对照[并发提交测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/test/agent-session-concurrent.test.ts)。
+
+---
+
+## 8.5 阅读点五：哪一行把一次提交延展为另一次运行？
+
+源码：[`agent-session.ts` · 第 2062–2080 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/agent-session.ts#L2062-L2080)
+
+本次只跟踪外层循环。先用铅笔盖住 `finally`，预测第一次错误后控制流到了哪里。
+
+```typescript
+try {
+    await this.agent.prompt(messages);
+    while (!this._agentRunAbortRequested) {
+        if (await this._handlePostAgentRun()) {
+            if (this._agentRunAbortRequested) break;
+            await this.agent.continue();
+            continue;
+        }
+        if (this._agentRunAbortRequested || !(await this._runBeforeSettleBoundary())) break;
+        if (this._agentRunAbortRequested) break;
+        await this.agent.continue();
+    }
+} finally {
+    if (this._agentRunAbortRequested) this._finishCancelledRetry();
+    this._failedResponse = undefined;
+    this._runSystemPromptOptions = undefined;
+    this._flushPendingBashMessages();
+    this._flushPendingCustomMessages();
+    await this._emitAgentSettled();
+```
+
+第一遍从 `agent.prompt(messages)` 返回。若 `_handlePostAgentRun()` 要求继续，且没有中止请求，进入第一个 `agent.continue()`。第二遍若没有后处理工作，还要询问 `_runBeforeSettleBoundary()`。该边界也没有后续工作时，循环才退出并进入收尾。
+
+**观察问题**　为什么不直接重新调用 `prompt(messages)`？
+
+**解读**　原始用户消息已经进入历史。继续运行可以利用会话为恢复准备好的状态，再次提交原问题却可能重复一条用户意图。另请注意两个 `continue()` 对应不同判断，不能把所有自动继续都归因于重试。
+
+看 [会话的后处理](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/agent-session.ts#L2143-L2185)。检查取消请求，取出最近助手消息，判断错误可否重试，必要时检查压缩恢复。返回的布尔值影响外层是否调用 `agent.continue()`。
 
 **离线回放**　打开 [临时错误重试测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/test/agent-session-retry.test.ts#L125-L179)。遮住断言，先画两列时间线。一列只记 `agent_start` 和 `agent_end`，另一列在自动恢复后再记录 `agent_settled`。把第一次错误改成不可重试错误，检查哪个箭头应该消失。再假设第二次进入了工具调用，对照[等待后续工具的测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/test/agent-session-retry.test.ts#L237)，回答等待到第一条助手消息会漏掉什么。
 
-### 8. 实验一 · 启动一次最小只读会话
+---
+
+# 9. 动手实验
+
+第一组控制工具集合，第二组只更换历史管理器。先写预测，再分别运行两个文件。它们不发送模型请求。另有一项使用真实模型的选做练习。
+
+## 实验一：启动一次最小只读会话
 
 保存为 `09.mts`，执行 `node 09.mts`。这里给出独立的工作目录与配置目录，从空历史开始，只启用 `read`。
 
@@ -214,7 +477,7 @@ try {
 
 将 `tools` 改为 `["read", "ls"]`，先保留原断言。观察差异后，把断言改为比较两个名称的集合。再思考如果你选择 `cwd` 时只把路径传给管理器，没有传给 SDK 工厂，相对路径应该由谁解析。回到 [官方工具配置示例](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/examples/sdk/05-tools.ts) 查证。
 
-#### 逐行追踪和观察
+### 逐行追踪和观察
 
 `mkdtemp` 创建专属目录，`join(cwd, "agent-data")` 给它独立配置位置。`SessionManager.inMemory(cwd)` 保管样例历史。三者分开设置，能避免误用个人历史。
 
@@ -222,7 +485,7 @@ try {
 
 记录一次成功启动、一次工具筛选不符合预期的结果。要能指出失败出现在工厂之前、工厂之内还是宿主的断言中。这里由宿主对期望值作比较，配置与预期不匹配时不应启动真正的模型工作。
 
-### 9. 实验二 · 固定项目，替换会话历史
+## 实验二：固定项目，替换会话历史
 
 保存为 `09b.mts` 并运行 `node 09b.mts`。只改变传入的管理器，工作目录和工具筛选保持一致。预测第二份会话能否得到第一份会话的约束。
 
@@ -262,7 +525,7 @@ for (const [name, manager] of [
 
 **破坏实验**　把 `excludeTools` 置为空数组。两个会话的工具集合都会改变，用户消息数仍符合原预测。这样就能把工具筛选错误与历史选择错误分离。
 
-#### 选做 · 接入真实模型
+### 选做 · 接入真实模型
 
 仅在已有可用模型和认证的环境中操作，会向所选模型服务发送样例内容。在本阶段已安装 SDK 的练习目录内新建可信的 `live/` 子目录，进入该子目录运行下面的 `09-live.mts`。在 `live/` 内放一份只含 `{"dependencies":{"typescript":"5.8.3"}}` 的 `package.json`。宿主会发现本机资源，使用之前确认其来源。
 
@@ -287,7 +550,20 @@ try {
 
 如果回复中出现 `5.8.3`，先核对是否出现过成功的 `read`，再核对读取的是哪个目录。即使声明值固定，也不能单据此认定磁盘中实际安装了该版本。对于 `^5.8.3`，还要区分版本范围、锁文件中的解析结果和安装目录中的版本。
 
-### 10. 工程思考 · 可见性与操作权限
+### 实验记录表
+
+| 输入 | 应记录的证据 | 得出的结论 |
+|---|---|---|
+| 只选 `read` | 名称数组和会话文件路径 | 工具选择与历史介质各自生效 |
+| 使用 `saved` | 1 条用户消息 | 恢复了旧历史 |
+| 换空管理器 | 0 条用户消息 | 相同工作目录不自动共享内存历史 |
+| 去掉排除项 | 多一个 `ls` | 名单变化不影响已有消息数 |
+
+---
+
+# 10. 工程设计思考
+
+## 10.1 可见性与操作权限
 
 `getActiveToolNames()` 能验证当前激活的工具。实际文件访问权限取决于运行进程、工具后端和其他扩展。只启用了 read，仍要检查用户提供的路径是否应被允许访问。内存管理器能避免保存历史文件，但不能阻止模型请求发送文件内容。保密要求必须落实在数据进入请求之前。
 
@@ -300,7 +576,21 @@ try {
 
 </details>
 
-### 11. 知识地图
+## 10.2 为什么要先订阅再提交？
+
+提交后的第一个运行事件可能在异步调用返回前发出。若宿主在 `await session.prompt(...)` 之后才监听，整段运行可能早已结束。可以先准备与项目绑定的监听器，再进入提交路径，并让抛错、取消和正常返回共享清理逻辑。
+
+## 10.3 为什么切换面板不应直接销毁会话？
+
+检查任务由项目服务发起时，面板仅是观察者。销毁会话会影响其他使用者。只有当所有者明确要停止任务时才中止，再按宿主策略等待收尾、解除订阅和释放资源。把“从屏幕移除”和“终止运行”分别做成测试。
+
+## 10.4 如何处理排队中的“先别改”？
+
+追加输入要等运行时到达合适的处理点。遇到需要立即停止的操作，应同时中止任务、撤销后续写入授权并检查已经发生的变化。不能把补充一句话当作已经成功回滚的证据。
+
+---
+
+# 11. 本讲知识地图
 
 ```text
 宿主生命周期
@@ -310,22 +600,57 @@ try {
 └── 切换项目 → 解绑旧监听器 → 重建会话 → 绑定新监听器
 ```
 
-### 12. 课后练习与参考答案
+---
 
-1. **基础题**　使用 `SessionManager.inMemory()` 是否允许工具读取文件？
-2. **调试题**　收到两个 `agent_end`，用户只点了一次。如何区分自动恢复和 UI 重复提交？
-3. **设计题**　用户输入「先别改，解释一下」。如果必须立即冻结副作用，使用 steering 足够吗？
+# 12. 课后练习
+
+## 12.1 基础理解题
+
+`SessionManager.inMemory()` 能否让 `read` 失去读取本地文件的能力？
 
 <details>
-<summary>参考答案</summary>
+<summary>参考答案与讲解</summary>
 
-内存管理器不限制文件访问。第二题要记录宿主提交次数、会话身份、运行边界和重试事件，用同一条时间线关联。第三题中 steering 在合适的轮次边界进入，不会自动回滚已经执行或进行中的操作。应结合显式中止、写入授权检查和事后状态核验。
+不能。它改变会话历史的保存方式。访问文件由工具、后端和进程权限决定。可以用实验一的 `undefined` 和激活的 `read` 两个观测表明内存模式下 read 仍能激活，实际能否访问具体文件还要核实执行权限。
 
 </details>
 
-**项目作业**　画一张“切换项目 A → B”的状态图，同时标明用户主动取消 A 与让 A 后台继续运行两种行为。至少包含资源归属、解绑时机和错误归属三个维度。
+## 12.2 架构分析题
 
-### 13. 源码阅读清单
+项目 A 仍在后台检查，用户切换到 B。画出监听器的交接过程，并标明哪个对象继续持有 A 的状态。
+
+<details>
+<summary>参考答案与讲解</summary>
+
+项目服务 A 保留会话和状态订阅，面板解除 A 的展示订阅，再绑定 B 的会话和快照。界面更新还要核对会话身份，A 的迟到结果只能更新 A。若用户要求终止 A，由 A 的所有者另行执行中止与清理。
+
+</details>
+
+## 12.3 执行过程推演题
+
+收到两个 `agent_end`、一个 `agent_settled`，第一条结束记录标注 `willRetry`。能否据此认定用户重复点击？还要收集什么？
+
+<details>
+<summary>参考答案与讲解</summary>
+
+不能。先对齐会话身份，再查看宿主提交编号和重试事件。一次提交可能产生失败、重试、成功两轮底层运行。若有两个独立提交编号，再检查第二条是在队列里等待、另起运行，还是被拒绝。
+
+</details>
+
+## 12.4 开放思考题
+
+需要把面板做成跨项目检查队列。只允许同一项目同时执行一个检查，你会用什么键管理并发？
+
+<details>
+<summary>参考答案与讲解</summary>
+
+可以按宿主确认的项目身份建立队列，每项绑定具体会话和提交序号，工作区关闭后明确任务归属。若路径可能存在别名，需要统一项目身份。不同会话仍可能共享文件，真正的写冲突要在后端再处理。
+
+</details>
+
+---
+
+# 13. 本讲源码阅读清单
 
 | 顺序 | 阅读入口 | 读完应能解释 |
 | --- | --- | --- |
@@ -335,13 +660,19 @@ try {
 | 4 | [会话运行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/agent-session.ts#L2037-L2082) | 一次请求为何可能启动多个底层运行 |
 | 5 | [重试测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/test/agent-session-retry.test.ts#L125-L179) | 怎样复现首次报错后的恢复 |
 
-### 14. 本讲总结
+---
+
+# 14. 本讲总结
 
 会话工厂确定初始资源，AgentSession 协调任务和恢复，宿主掌握用户看到的界面状态。工程上应分别验证输入是否被受理、工作是否停止、结果是否有效。即使复用了同一个项目目录，也不能推断历史相同。
 
 **过关标准**　画出实例所有权和事件方向，能说明为什么要在提示前订阅、为什么要在 finally 释放，以及只观察 `agent_end` 可能漏掉什么。
 
-### 15. 下一讲预告 · 谁真正改了文件？
+---
+
+# 15. 下一讲预告
+
+## 谁真正改了文件？
 
 现在面板已能读取声明版本。接下来需要把编译目标从 ES2020 改到 ES2022，同时保留说明字段中的旧字符串。第 10 讲从一次会误伤其他字段的全文替换开始，逐步构建可验证的编辑流程。
 
@@ -349,22 +680,47 @@ try {
 
 <a id="lesson-10"></a>
 
-## 第 10 讲 · Coding Tools 的读写边界
+# 第 10 讲：Coding Tools 的读写边界
 
-> **Pi Agent 框架深度解析 · 从极简内核到可扩展 Agent**
-> 第四阶段 · [Pi v1.12.0](https://github.com/earendil-works/pi/tree/v1.12.0/packages) · ★★★★☆ · 120 分钟
+> **课程名称**：《Pi Agent 框架深度解析：从极简内核到可扩展 Agent》  
+> **课程阶段**：第四阶段 · 把运行时组装成编程助手  
+> **源码版本**：[Pi v1.12.0](https://github.com/earendil-works/pi/tree/v1.12.0)  
+> **预计学习时间**：120 分钟  
+> **难度等级**：★★★★☆
 
-### 0. 导读 · 一份文件里的两个 ES2020
+---
+
+## 0. 本讲导读
+
+**一份文件里的两个 ES2020**
 
 用户只想改变编译器设置，文档性字段也恰好包含同样的旧值。模型给出了正确的新目标，就能安全落盘吗？这一讲把“改对一行”拆成读取、定位、校验、执行和复核。
+
+### 0.1 学习目标
+
+完成本讲后，你应该能够独立完成以下任务。
 
 - [ ] 能预测 read 的分页边界，识别输出中的附加提示。
 - [ ] 能为 edit、write、bash 选择适用场景并解释失败条件。
 - [ ] 能用内存后端验证一次成功和两次失败，解释为什么操作次数与最终内容要分开检查。
+- [ ] 画出从工具请求到文件后端、再返回消息的路径。
+- [ ] 能用同一份输入区分重叠、歧义和陈旧修改。
+- [ ] 能解释一次取消后还要核验哪些副作用。
 
-**时间安排**　需求与风险 15 分钟，工具路径与源码 35 分钟，两个实验 50 分钟，异常推演与总结 20 分钟。
+### 0.2 本讲学习路线
 
-### 1. 先定义目标和不变量
+| 环节 | 内容 | 时间 |
+|---|---|---:|
+| 第一部分 | 修改意图与不变量 | 10 min |
+| 第二部分 | 工具契约和分层 | 15 min |
+| 第三部分 | 读取与并发 | 15 min |
+| 第四部分 | 编辑和事件时序 | 15 min |
+| 第五部分 | 匹配、落盘与进程控制 | 25 min |
+| 第六部分 | 两组内存实验和错误恢复 | 40 min |
+
+---
+
+# 1. 先定义目标和不变量
 
 项目的编译配置如下。产品希望提高编译目标，同时保留说明字段。
 
@@ -376,7 +732,9 @@ try {
 
 这次任务的不变量有三个。文档字段仍为 ES2020，目标字段必须变为 ES2022，任何无法确认匹配位置的请求都不得触发写入。先写下这些不变量，才能判断一个看似成功的替换是否满足需求。
 
-### 2. 四种能力，四种完成条件
+---
+
+# 2. 四种能力，四种完成条件
 
 | 工具 | 输入和可观察结果 | 阅读问题 |
 | --- | --- | --- |
@@ -389,7 +747,9 @@ try {
 
 操作的粒度决定应该验证什么。read 的关键是信息范围，edit 的关键是匹配依据，write 的关键是完整替换内容，bash 的关键是进程的结束状态和实际副作用。用 write 实现局部变更时，宿主需要自己承担保留文件中其他内容的责任。
 
-### 3. 工具执行的分层架构
+---
+
+# 3. 工具执行的分层架构
 
 ```mermaid
 flowchart LR
@@ -403,7 +763,9 @@ flowchart LR
 
 这个分层决定实验的覆盖边界。直接调用 `createEditTool(...).execute(...)` 可检查替换与写入逻辑，但不会自动覆盖模型参数校验或审批扩展。若需要验证用户拒绝之后不会写入，就要从审批之前发起测试，并在最下游放一个写入计数器。
 
-### 4. Read 的输出为什么不能直接写回？
+---
+
+# 4. Read 的输出为什么不能直接写回？
 
 考虑只有四行的 `fixture.json`。第一次读取前两行时，读工具可能在正文后附上“还有两行，请从 offset=3 继续”之类的操作提示。此时直接用 `JSON.parse` 解析第一次结果会失败，即使磁盘文件完全合法。
 
@@ -418,7 +780,19 @@ flowchart LR
 
 还要区分“获得文件的一部分”和“获得另一个版本的一部分”。若用户在读取两页之间修改了文件，拼接结果可能从未在任何单一时刻存在。对稳定性要求高的业务，应在同一个快照上分页，或在开始和结束时核对可靠的文件版本。
 
-### 5. 追踪一份编辑请求
+---
+
+# 5. 排队能保护什么？
+
+阅读[同文件写入队列](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/tools/file-mutation-queue.ts#L32-L85)。访问同一目标的变更要等待前面的操作释放，互不相交的目标仍可并行。队列使用进程内数据结构，其他程序写文件不受这张表约束。
+
+假设两个操作都从版本 v1 开始准备。A 先修改目标生成 v2，B 在队列中等待。B 出队后如果按旧目标精确匹配，可能收到未找到。如果使用整文件写入 v1 派生的结果，就可能把 A 的变更覆盖掉。队列让实际执行有顺序，无法替代业务合并和版本校验。
+
+---
+
+# 6. 一次编辑请求的完整生命周期
+
+## 6.1 先把意图变成数据
 
 以目标字段为例，传入工具的参数可以被简化为下面的 JSON。注意 `edits` 数组中的引号转义。
 
@@ -439,42 +813,288 @@ flowchart TD
 
 第一步从相对路径定位工作对象。第二步读取当下的原文。第三步按用户请求生成所有匹配位置。第四步计算替换结果及差异。第五步才真正交给写入后端。最后返回执行说明。模型接收到的成功消息不能替代对写后内容的复查。
 
-### 6. 排队能保护什么？
+---
 
-阅读[同文件写入队列](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/tools/file-mutation-queue.ts#L32-L85)。访问同一目标的变更要等待前面的操作释放，互不相交的目标仍可并行。队列使用进程内数据结构，其他程序写文件不受这张表约束。
+## 6.2 跟踪一次成功修改
 
-假设两个操作都从版本 v1 开始准备。A 先修改目标生成 v2，B 在队列中等待。B 出队后如果按旧目标精确匹配，可能收到未找到。如果使用整文件写入 v1 派生的结果，就可能把 A 的变更覆盖掉。队列让实际执行有顺序，无法替代业务合并和版本校验。
+```mermaid
+sequenceDiagram
+    participant M as 模型
+    participant A as Agent Loop
+    participant T as edit
+    participant F as 文件后端
+    M-->>A: toolCall b，定位 target 字段
+    A->>A: 校验参数，检查调用策略
+    A->>T: execute(b, args)
+    T->>F: 读取当前版本
+    F-->>T: target 与 note 均为 ES2020
+    T->>T: 匹配一个区间，生成差异
+    T->>F: 写入 target 为 ES2022 的内容
+    F-->>T: 写入操作结束
+    T-->>A: 结果文本与差异信息
+    A->>M: 下一轮带上工具结果
+```
 
-### 7. 源码精读 · 匹配、差异与写入
+1. **提出请求**。模型生成调用 `b`，传入了上一小节的 `edits` 数组。此刻后端累计写入数为 0。
+2. **校验参数与授权**。确保请求形状正确，再由策略对实际变更做决定。一个包含 `path` 的合法参数也可能指向未授权文件。
+3. **选取原文**。工具进入队列后读取文件。若等候期间内容改变，这次读到的可能已经是新版本。
+4. **建立替换**。完整字段 `"target":"ES2020"` 匹配一次。只传 `ES2020` 会命中说明字段，不能继续。
+5. **形成差异**。此时已能展示目标与说明字段的不同命运。由工具计算的差异还没有让后端写入次数增加。
+6. **执行写入**。后端成功返回后累计写入数为 1。如果在请求发出和收到回执之间断连，本次写入状态要标为待核实。
+7. **返回结果**。内核把 `toolCallId=b` 的结果交还给后续推理。若任务要求验证，还应读取实际内容，核对目标和所有必须保留的字段。
 
-#### 阅读点一至三 · 原文、唯一性与差异
+---
+
+# 7. 从工具事件定位一次失败
+
+## 7.1 以调用 ID 连接各个阶段
+
+以下只保留教学所需字段，忽略流式增量。假设三次调用均进入工具实现，宿主没有在前置钩子中拦截。
+
+```text
+tool_execution_start   a    edit
+tool_execution_end     a    isError=true     匹配两处
+tool_execution_start   b    edit
+tool_execution_end     b    isError=false    替换一个区间
+tool_execution_start   c    edit
+tool_execution_end     c    isError=true     旧原文不存在
+```
+
+如果只看“结束”次数，会得到三次。如果看成功的工具执行，只剩一次。如果问磁盘实际持久化了多少次，这份日志本身不足以作答。需要把调用 ID 与后端的写操作记录关联。
+
+## 7.2 为什么用直接调用做实验？
+
+第 9 节直接使用 `execute`，没有 Agent Loop 负责发送上述事件。可观测数据变成 Promise 的结果、返回的差异和后端写入次数。要调试“为什么审批没有触发”，应该沿工具调度和扩展绑定链路检查。要调试“为什么两个旧片段无法一起替换”，直接固定工具输入更容易定位。
+
+---
+
+# 8. 源码精读：沿着一条主线阅读
+
+按读取、匹配、修改、整文件写入、进程执行的顺序阅读。前面三个断点处理同一份配置，后面两个断点回答为什么取消操作之后仍要检查项目。
+
+以下代码节选自对应链接的 v1.12.0 源码，统一了缩进。`// …` 表示中间省略的行。片段依赖所在函数的局部变量，请在源文件中对照阅读。
+
+---
+
+## 8.1 阅读点一：下一页的起点能直接使用数组下标吗？
+
+源码：[`read.ts` · 第 321–351 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/tools/read.ts#L321-L351)
+
+用四行短文本，指定 `offset=1, limit=2`。假设首行不超限、输出也没有被系统截断。先读最后的用户限制分支。
+
+```typescript
+if (startLine >= totalFileLines) {
+    throw new Error(`Offset ${offset} is beyond end of file (${totalFileLines} lines total)`);
+}
+// A user-specified limit is honored before truncation.
+const userLimitedLines =
+    limit === undefined ? undefined : Math.min(startLine + limit, totalFileLines) - startLine;
+// …
+} else if (userLimitedLines !== undefined && startLine + userLimitedLines < totalFileLines) {
+    // User-specified limit stopped early, but the file still has more content.
+    const remaining = totalFileLines - (startLine + userLimitedLines);
+    const nextOffset = startLine + userLimitedLines + 1;
+    outputText = `${truncation.content}\n\n[${remaining} more lines in file. Use offset=${nextOffset} to continue.]`;
+} else {
+    // No truncation and no remaining user-limited content.
+    outputText = truncation.content;
+```
+
+1. `startLine` 是内部下标 0，`totalFileLines` 为 4。
+2. `userLimitedLines = min(0 + 2, 4) - 0 = 2`，说明本页取了两行。
+3. 剩余行数为 2，下一页给用户的起点为 `0 + 2 + 1 = 3`。
+4. 第二页使用内部下标 2。此时 `2 + 2 < 4` 为假，直接输出正文。
+
+**观察问题**　如果第一页实际只能返回一行，仍然用 3 吗？
+
+**解读**　不能。系统先截断时落入前面的分支，常规续读取决于真实输出行数。若首行本身就超出字节限制，还要单独处理，不能假设每次返回都有一整行可拼接。
+
+---
+
+## 8.2 阅读点二：怎样判断替换有歧义？
+
+源码：[`edit-diff.ts` · 第 359–393 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/tools/edit-diff.ts#L359-L393)
+
+给每次替换准备一张纸条。纸条上写原文起点、长度和新文本，先不动文件。
+
+```typescript
+const initialMatches = normalizedEdits.map((edit) => fuzzyFindText(normalizedContent, edit.oldText));
+const usedFuzzyMatch = initialMatches.some((match) => match.usedFuzzyMatch);
+const replacementBaseContent = usedFuzzyMatch ? normalizeForFuzzyMatch(normalizedContent) : normalizedContent;
+
+const matchedEdits: MatchedEdit[] = [];
+for (let i = 0; i < normalizedEdits.length; i++) {
+    const edit = normalizedEdits[i];
+    const matchResult = fuzzyFindText(replacementBaseContent, edit.oldText);
+    if (!matchResult.found) {
+        throw getNotFoundError(path, i, normalizedEdits.length);
+    }
+
+    const occurrences = countOccurrences(replacementBaseContent, edit.oldText);
+    if (occurrences > 1) {
+        throw getDuplicateError(path, i, normalizedEdits.length, occurrences);
+    }
+// …
+matchedEdits.sort((a, b) => a.matchIndex - b.matchIndex);
+for (let i = 1; i < matchedEdits.length; i++) {
+    const previous = matchedEdits[i - 1];
+    const current = matchedEdits[i];
+    if (previous.matchIndex + previous.matchLength > current.matchIndex) {
+        throw new Error(
+            `edits[${previous.editIndex}] and edits[${current.editIndex}] overlap in ${path}. Merge them into one edit or target disjoint regions.`,
+        );
+    }
+}
+```
+
+调用 a 的 `oldText` 是 `ES2020`。找到第一个位置还不够，`occurrences` 为 2，于是抛错。调用 b 指定完整字段，只有一个位置。调用 c 重放旧片段，`matchResult.found` 为假，在计数前已失败。
+
+**观察问题**　如果每条纸条都只命中一次，可以任意组合吗？
+
+**解读**　假设两个区间是 `[2, 7)` 与 `[6, 9)`。按起点排序后，前一个结束位置 7 大于后一个起点 6，说明重叠。把第二个起点改为 7 就只剩相邻。
 
 在 [edit-diff.ts](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/tools/edit-diff.ts#L343-L405) 中注意，所有替换都基于同一份原文匹配。给定原文 `abc`，第一个替换把 `a` 变成 `x`，第二个替换若要求从 `xbc` 继续匹配，能成功吗？不能。第二项仍然需要在原始内容中找到目标。相邻改动如有重叠，应合并为一个替换。
 
 工具契约要求提供准确且唯一的旧文本。实现会优先精确匹配，某些情况下还会进行规范化后的模糊匹配。不要把它当作严格的逐字节版本检查。若必须防止覆盖并发修改，宿主还需设计锁或版本条件。
 
-再看 [edit.ts 的写入顺序](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/tools/edit.ts#L190-L221)。为何先生成差异再写入？如果文件写完后才发现 diff 计算出错，模型可能误以为什么都没发生，继而重复提交。官方的[故障注入测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/test/edit-tool-diff-before-write.test.ts)让 diff 函数抛错，断言写入函数从未被调用。这个保障只覆盖该失败点，不能推导出任意写失败都能回滚。
+---
 
-#### 阅读点四和五 · 终止信号与后端收尾
+## 8.3 阅读点三：差异计算应该放在写入之前还是之后？
+
+源码：[`edit.ts` · 第 195–212 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/tools/edit.ts#L195-L212)
+
+继续追调用 b。在 `baseContent`、`newContent` 和 `finalContent` 旁写下它们各自服务于哪个步骤。
+
+```typescript
+const { bom, text: content } = splitBom(rawContent);
+const normalizedContent = normalizeToLF(content);
+const { baseContent, newContent, replacements } = applyEditsToNormalizedContent(
+    normalizedContent,
+    edits,
+    shown,
+);
+// Diff before writing, so diff computation cannot fail after the write.
+const editDiff = generateEditDiff(shown, baseContent, newContent, replacements);
+throwIfAborted();
+// …
+const finalContent =
+    bom +
+    (content === normalizedContent ? newContent : applyReplacementsToOriginal(content, replacements));
+await ops.writeFile(absolutePath, finalContent);
+throwIfAborted();
+```
+
+先拆出不可见的 BOM，把换行规范化，再用原文和替换集合计算新内容。`generateEditDiff` 用于产生差异。真正写入时还要把 BOM 与应保留的原始换行带回来。即使教学数据只用 LF，真实文件也可能需要这一步。
+
+**观察问题**　如果让 `generateEditDiff` 抛错，`ops.writeFile` 会执行吗？如果在最后一次 `throwIfAborted()` 抛错呢？
+
+**解读**　前者没有进入写入，后者写入已经返回。可对照[官方故障注入测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/test/edit-tool-diff-before-write.test.ts)，它验证差异计算失败时没有调用写后端。这个断言不能证明任意时刻出错都能回滚。
+
+---
+
+## 8.4 阅读点四：取消整文件写入为何要等进行中的调用结束？
+
+源码：[`write.ts` · 第 64–82 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/tools/write.ts#L64-L82)
+
+保持 `absolutePath` 不变，将两个写操作 A、B 放到同一队列。把每个 `await` 视作可能收到取消通知的位置。
+
+```typescript
+const absolutePath = resolveToCwd(path, ctx?.cwd || cwd);
+const dir = dirname(absolutePath);
+return withFileMutationQueue(absolutePath, async () => {
+// …
+const throwIfAborted = (): void => {
+    if (signal?.aborted) throw new Error("Operation aborted");
+};
+
+throwIfAborted();
+// Create parent directories if needed.
+await ops.mkdir(dir);
+throwIfAborted();
+
+// Write the file contents.
+await ops.writeFile(absolutePath, content);
+throwIfAborted();
+```
+
+| 取消发生的时刻 | A 可能已经改变了什么？ |
+|---|---|
+| 进入队列但未执行 | 尚未通过第一次中止检查 |
+| `mkdir` 等待中 | 父目录可能创建，后面的检查可以阻止写文件 |
+| `writeFile` 等待中 | 文件可能已经改变，恢复后才能观察中止 |
+
+**观察问题**　若一收到取消就从外层拒绝 Promise，B 会看到什么问题？
+
+**解读**　队列可能提前释放，A 的底层调用还没有结束，B 已经开始操作同一目标。这里将中止检查放到等待点之后，确保该任务仍持有队列位置。
+
+**读码任务**
+
+分别标出调用写入函数前最后一个可能抛错的位置，以及写入函数返回后生成结果的位置。在这两个位置间引入一次进程崩溃，观察为什么外层仅凭“未收到成功响应”不能判断文件是否已改。先恢复只读核验能力，再决定如何继续。
+
+---
+
+## 8.5 阅读点五：命令超时和用户中止使用同一个时钟吗？
+
+源码：[`bash.ts` · 第 147–190 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/tools/bash.ts#L147-L190)
+
+先标记计时起点，再分别追踪超时回调和外部信号。
+
+```typescript
+const startedAt = performance.now();
+// …
+const onAbort = () => {
+    if (child.pid) killProcessTree(child.pid);
+};
+// …
+if (timeoutMs !== undefined) {
+    timeoutHandle = setTimeout(
+        () => {
+            timedOut = true;
+            exitedBeforeDeadlineAfterMs = shellExitedAfterMs;
+            // Also when the shell already exited: on Unix the group kill still reaches background
+            // processes holding the pipes. Windows cannot find them once the shell pid is gone.
+            if (child.pid) killProcessTree(child.pid);
+        },
+        timeoutMs - (performance.now() - startedAt),
+    );
+// …
+if (signal) {
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+}
+// Handle shell spawn errors and wait for the process to terminate without hanging
+// on inherited stdio handles held by detached descendants.
+const exitCode = await waitForChildProcess(child);
+if (signal?.aborted) {
+    throw new Error("aborted");
+```
+
+`startedAt` 在 `spawn` 返回子进程句柄之后记录。设 `timeoutMs=2000`，安装定时器前已经过 12 毫秒，计划的剩余等待约为 1988 毫秒。超时回调会设置 `timedOut`，而 `onAbort` 响应外部信号。两条路径都可能尝试结束进程树。
+
+**观察问题**　看到进程被终止，能否直接告诉用户“超时且什么都没有生成”？
+
+**解读**　应先区分中止与超时，再检查实际退出状态、进程平台和产物。尤其要注意管道句柄与父进程的寿命可能不同。
 
 假设从工程代码调用 `bash`，要求在两秒内完成编译检查。命令启动后可能产生多个输出块，程序也可能在退出前生成缓存文件。实际排查时先画这条时间线。
 
 ```text
 0.0s  工具接收 command 与 timeout=2，检查参数
-0.1s  本地进程启动
+0.1s  本地进程启动，开始计时
 0.8s  收到第一段诊断信息
 1.5s  编译器已写入部分产物
-2.0s  达到超时阈值，触发停止流程
+2.1s  达到超时阈值，触发停止流程
 随后  收集退出状态、错误和剩余输出
 ```
 
 以上数字是假设数据，停止流程有实际调度延迟。阅读 [bash.ts 的执行后端](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/tools/bash.ts#L119-L192)，观察计时器和中止信号各从何处进入。普通非零退出、超时和用户取消具有不同含义。非零退出需要分析诊断，超时需要确认进程状态与产物，取消则应尊重用户意图。三个分支都不适合无条件重试带副作用的命令。
 
-对照 [write.ts](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/tools/write.ts#L57-L87)。如果在文件系统操作进行中收到取消信号，过早释放队列可能让下一次写入与上次尚未返回的操作争用同一文件。等待进行中的调用收尾与防止新任务启动同样重要。
+---
 
-**读码任务**　分别标出调用写入函数前最后一个可能抛错的位置，以及写入函数返回后生成结果的位置。在这两个位置间引入一次进程崩溃，观察为什么外层仅凭“未收到成功响应”不能判断文件是否已改。先恢复只读核验能力，再决定如何继续。
+# 9. 动手实验
 
-### 8. 实验一 · 逐页读取并校验原文
+沿着“第一页读到什么、第二页从哪里续、哪一次写入发生”的顺序完成两个实验。输入不同，断言覆盖的故障也不同。
+
+## 实验一：逐页读取并校验原文
 
 保存为 `10b.mts`，运行 `node 10b.mts`。用四行已知文本替代磁盘读取，让 `createReadTool` 真正计算输出。每个读取请求的 ID 独立，页码由 `offset` 决定。
 
@@ -511,7 +1131,7 @@ console.log(left, right)
 
 **反例**　把第二页起始行改为 2。内容将与第一页重叠，最后一行还没有被读取。若只检查是否出现了 `module`，会误判读取成功。最后的解析断言能够识别这次错误。
 
-### 9. 实验二 · 在内存中运行真实编辑算法
+## 实验二：在内存中运行真实编辑算法
 
 保存为 `10.mts`，执行 `node 10.mts`。这里实际调用 Pi 导出的 `createEditTool`，替换其文件操作，保留真实匹配和差异计算逻辑。直接调用 `execute` 会绕开 Agent Loop、扩展拦截与工具调度，适合验证工具内部行为。
 
@@ -552,7 +1172,7 @@ console.log("writes", writes, file)
 
 **故障实验**　把第一次调用前的 `file` 改为仅含一个 `ES2020` 的文本。第一个 `assert.rejects` 应失败，说明原测试确实依赖“重复匹配”这个前提。恢复后，在成功写入前模拟他人把目标改成 ES2021。观察 b 的错误，并解释为什么继续重放旧请求不合理。
 
-#### 从调用到返回的五个观察点
+### 从调用到返回的五个观察点
 
 1. `operations` 替换了对目标内容的存取。`access` 始终成功，`readFile` 由当前内存字符串构造字节缓冲区。因此这里没有覆盖操作系统权限错误。
 2. `edit.execute` 每次携带不同的调用 ID。ID 有助于关联日志，本实验真正阻止陈旧写入的是原文匹配。
@@ -560,7 +1180,20 @@ console.log("writes", writes, file)
 4. 第二次使用包含字段名的片段消除歧义。断言比较解析后的整个对象，因此可以同时检查 `note` 没变。
 5. 第三次提交的旧片段已经不存在。注意“旧值不匹配”和“第一次写入从未成功”含义不同。要知道原因，还需对照第一次操作记录和当前内容。
 
-### 10. 工程思考 · 如何证明授权与结果一致？
+### 实验记录表
+
+| 调用 | 第一项证据 | 第二项证据 |
+|---|---|---|
+| p1、p3 | 第一页提示 `offset=3` | 拼接后 target 可解析 |
+| a | 唯一性错误 | 写入计数 0 |
+| b | 成功 | target 改变，note 保留 |
+| c | 找不到旧片段 | 累计写入仍为 1 |
+
+---
+
+# 10. 工程设计思考
+
+## 10.1 如何证明授权与结果一致？
 
 考虑从「已读取」到「已验证」之间的四个问题。
 
@@ -578,7 +1211,21 @@ console.log("writes", writes, file)
 
 再想一个竞态。在审批窗口打开时显示的是 v1 差异，批准前另一个程序改了同一文件。只把批准绑定到文件名会让旧批准覆盖新内容。更可靠的方案需要将授权绑定到明确的操作、候选差异和版本，并在真正写入处处理版本变化。涉及多进程时要明确谁提供条件写入能力。
 
-### 11. 知识地图
+## 10.2 为什么不能把原始结果直接传给 write？
+
+工具给后续模型准备了可读提示，其中可能包含分页信息。若把页面尾部的提示当成原文，即使正确拼出所有行也可能破坏 JSON。审批与实际修改应基于受控来源取得的文件快照。
+
+## 10.3 什么场景更适合整文件写入？
+
+生成一个完全由系统负责、没有手工编辑者的新文件时，提交完整内容通常更容易验证。若只准备调整一项用户维护的配置，较小的局部替换更容易审查。两种方案都要显式处理版本冲突。
+
+## 10.4 编译命令退出为零就证明部署安全吗？
+
+编译针对当前版本和配置完成，只能说明这一步检查通过。还要核对实际编译器、继承配置、输出文件以及部署环境支持的语言级别。例如目标环境只验证过 ES2020，ES2022 的编译成功不能替代兼容性测试。
+
+---
+
+# 11. 本讲知识地图
 
 ```text
 读 → 限定范围 → 分页或截断 → 确认是否取得完整证据
@@ -587,24 +1234,57 @@ console.log("writes", writes, file)
 命令 → 参数与环境 → 启动 → 进度 → 退出 / 取消 / 超时 → 核实副作用
 ```
 
-### 12. 课后练习与参考答案
+---
 
-**练习一**　A 正在编辑 `tsconfig.json`。B 申请写入相同文件，C 编辑无关的 `package.json`。按队列机制画出允许的并行关系。再加入来自 IDE 的第四个写入 D。
+# 12. 课后练习
 
-**练习二**　工具调用顺序是读 → 等审批 → 写。等待时有人只改动了 `note`，目标片段仍唯一。系统是否能保证写入前后的完整文件版本一致？
+## 12.1 基础理解题
 
-**练习三**　收到“命令执行超时”，又看到编译产物。若要验证本次变更确实能编译通过，还缺什么证据？
+四行文本从第一行取两行。如果第二次使用 `offset=2`，会重复和遗漏哪些行？
 
 <details>
-<summary>参考答案</summary>
+<summary>参考答案与讲解</summary>
 
-B 等待 A，独立文件 C 可以并行，外部程序 D 不在这张进程内队列表中。唯一片段仍能匹配不保证文件整体未变。要保护审批的完整快照，应对版本做条件写入或采用适用的锁。已有产物可能是旧版本或部分输出，需确认本次输入版本、编译进程完整结束、退出码与诊断，并核实产物来自该次执行。
+第一页是 1、2，第二页是 2、3。第二行重复，第四行遗漏。判断第二页是否包含第三行的某个字段无法证明分页正确，应同时验证边界和完整结构。
 
 </details>
 
-**加练**　在第 9 节将内存后端的写入函数改成“先修改字符串，再抛出错误”。捕获异常后检查计数和内容。你的状态机是否能表示“返回失败，副作用已经发生”？试着写出一份不误导用户的结果报告。
+## 12.2 架构分析题
 
-### 13. 源码阅读清单
+A 正在编辑配置，B 要整体覆盖同一路径，C 处理另一个文件，外部 IDE 也会写配置。画出队列能保证的关系。
+
+<details>
+<summary>参考答案与讲解</summary>
+
+同一进程内走相同队列键的 B 要等待 A。C 可以与它们并行。IDE 不在进程内这张表中，任何时刻都可能改变内容。若必须保护审批时的完整版本，要用各写入方遵守的协调机制或原子条件更新。
+
+</details>
+
+## 12.3 执行过程推演题
+
+审批前目标字段唯一。有人只改了说明字段，随后工具重读文件、匹配原目标并写入。能否声称用户批准的完整快照仍然有效？
+
+<details>
+<summary>参考答案与讲解</summary>
+
+匹配可能成功，原目标保持唯一。整体版本已经变化。要先说明授权粒度。若针对完整快照的审批已过期，必须重新核验并确认。若明确采用字段级策略，也要检查其他变化是否影响该操作的语义。
+
+</details>
+
+## 12.4 开放思考题
+
+将实验二的后端改成先改变字符串并增加计数，再抛错。怎样让结果报告对下一位操作员有用？
+
+<details>
+<summary>参考答案与讲解</summary>
+
+把工具返回状态、写入次数和复查状态分列。示例报告可写“工具报告失败，写后端调用 1 次，复查显示目标 ES2022 且说明字段未变。尚未完成编译验证”。若复查失败，就保留结果未知的状态，避免直接重试。
+
+</details>
+
+---
+
+# 13. 本讲源码阅读清单
 
 | 阅读入口 | 观察重点 |
 | --- | --- |
@@ -614,13 +1294,19 @@ B 等待 A，独立文件 C 可以并行，外部程序 D 不在这张进程内�
 | [写入后端](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/tools/write.ts#L57-L87) | 为什么取消不能自动回滚 |
 | [差异失败测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/test/edit-tool-diff-before-write.test.ts) | 如何验证副作用次数为零 |
 
-### 14. 本讲总结
+---
+
+# 14. 本讲总结
 
 一次正确的修改需要同时满足输入完整、目标明确、权限有效和结果可核实。读取提示与文件正文混淆会导致错误输入。唯一匹配与排队有助于减少冲突，但仍需考虑外部写入和审批期间的版本变化。工具执行结果只是证据链的一环。
 
 **过关标准**　能用调用次数和文件内容证明只有 b 写入，解释为何只检查工具成功文本不够，并区别工具注册、审批和系统隔离。
 
-### 15. 下一讲预告 · 成功读取反而带来新问题
+---
+
+# 15. 下一讲预告
+
+## 成功读取反而带来新问题
 
 项目日志很长，工具一次次把结果加入历史。上下文装不下时，如何保留最初那句「先评估，禁止修改」？第 11 讲手算压缩阈值和合法切分点。
 
@@ -628,22 +1314,47 @@ B 等待 A，独立文件 C 可以并行，外部程序 D 不在这张进程内�
 
 <a id="lesson-11"></a>
 
-## 第 11 讲 · 系统指令、上下文预算与压缩
+# 第 11 讲：系统指令、上下文预算与压缩
 
-> **Pi Agent 框架深度解析 · 从极简内核到可扩展 Agent**
-> 第四阶段 · [Pi v1.12.0](https://github.com/earendil-works/pi/tree/v1.12.0/packages) · ★★★★☆ · 120 分钟
+> **课程名称**：《Pi Agent 框架深度解析：从极简内核到可扩展 Agent》  
+> **课程阶段**：第四阶段 · 把运行时组装成编程助手  
+> **源码版本**：[Pi v1.12.0](https://github.com/earendil-works/pi/tree/v1.12.0)  
+> **预计学习时间**：120 分钟  
+> **难度等级**：★★★★☆
 
-### 0. 导读 · Agent 为什么忘了第一句要求？
+---
+
+## 0. 本讲导读
+
+**Agent 为什么忘了第一句要求？**
 
 用户交代「先评估，暂时不写文件」，随后团队检查了依赖树、编译配置和一大段构建日志。到最后一步，助手却开始建议自动修改。是模型忘记了，最早的消息没有进入请求，还是它从未得到过这条约束？
+
+### 0.1 学习目标
+
+完成本讲后，你应该能够独立完成以下任务。
 
 - [ ] 区分系统指令、活动分支、上下文投影与实际模型请求。
 - [ ] 手算一次压缩触发条件和切分点，理解工具调用与结果之间的关系。
 - [ ] 通过两次压缩检验事实有没有遗失，说明压缩失败后的恢复边界。
+- [ ] 画出一条消息从磁盘记录进入模型请求的路径。
+- [ ] 能解释为何压缩后的估算不能直接沿用旧请求的 usage。
+- [ ] 能通过压缩事件区分成功恢复、取消和没有可压材料。
 
-**时间安排**　案例与指令来源 20 分钟，预算和源码 35 分钟，两个压缩实验 45 分钟，恢复与复盘 20 分钟。
+### 0.2 本讲学习路线
 
-### 1. 先把“记住”分成三个问题
+| 环节 | 内容 | 时间 |
+|---|---|---:|
+| 第一部分 | 遗忘故障与可见范围 | 10 min |
+| 第二部分 | 指令来源与历史投影 | 15 min |
+| 第三部分 | 阈值和切点手算 | 15 min |
+| 第四部分 | 压缩与恢复时序 | 15 min |
+| 第五部分 | 从用量估算到追加检查点 | 25 min |
+| 第六部分 | 两轮压缩实验与语义验收 | 40 min |
+
+---
+
+# 1. 先把“记住”分成三个问题
 
 | 位置 | 开发者要问的问题 |
 | --- | --- |
@@ -655,7 +1366,9 @@ B 等待 A，独立文件 C 可以并行，外部程序 D 不在这张进程内�
 
 例如团队将“只读”写进规划文档，但实际操作人在另一目录启动了会话。若该文档没有进入任何项目资源，模型自然无从获得。此时追踪压缩算法只会浪费时间，应先检查资源发现。
 
-### 2. 规则从哪里进入系统？
+---
+
+# 2. 规则从哪里进入系统？
 
 换个角度看：用户说“帮我看看”，模型怎么知道是哪个工作目录、能用哪些工具、是否需要看项目规则？在 [buildSystemPromptSections](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/system-prompt.ts#L146-L215) 中按变量名追踪下列部分。
 
@@ -674,7 +1387,9 @@ B 等待 A，独立文件 C 可以并行，外部程序 D 不在这张进程内�
 
 **对照例子**　把“所有日志应保留原始时间戳”写在项目说明里，又在临时用户消息中补充“本次只展示错误”。一个是项目长期约定，一个是当次呈现偏好。摘要需要保留仍然有效的偏好，也要给它标注作用范围，避免在未来任务里沿用已经失效的临时要求。
 
-### 3. 架构 · 从原始条目到模型请求
+---
+
+# 3. 架构 · 从原始条目到模型请求
 
 ```mermaid
 flowchart TD
@@ -702,7 +1417,9 @@ flowchart LR
 
 一个扩展如果只希望在下一次请求中隐藏无关日志，可以在对应的消息处理阶段做选择。若要求永久不再访问一份材料，就必须从数据访问与保留策略入手。上下文压缩既不会保证原日志删除，也不能充当授权系统。
 
-### 4. 预算不是一个数字
+---
+
+# 4. 预算不是一个数字
 
 打开[压缩设置](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/compaction/compaction.ts#L126-L142)和 [shouldCompact](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/compaction/compaction.ts#L267-L270)。该函数在自动压缩开启时使用严格大于判断。手动调用 `session.compact()` 会直接发起压缩，不等待自动阈值。 [手动压缩入口](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/agent-session.ts#L3031-L3046)
 
@@ -715,13 +1432,15 @@ flowchart LR
 
 用量取值也很重要。读[估算逻辑](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/compaction/compaction.ts#L166-L227)，关注最近可用的模型用量和之后新增的消息估算。字符数只能作近似。一次阈值检查通过，也不等于已经产生了可用摘要。
 
-#### 例题 · 默认参数下的触发位置
+### 例题 · 默认参数下的触发位置
 
 假设模型窗口为 128,000，预留 16,384，阈值就是 111,616。若当前估算用量等于 111,616，严格大于的条件仍不满足。增加一条估算为 30 个 token 的工具结果便越过了阈值。此时把近期预算从 20,000 调低到 10,000，并不能把触发阈值改成 118,000。两个参数分别解决“何时开始压缩”和“尽量保留多少近期内容”。
 
 还要考虑摘要本身会消耗空间和模型调用额度。一个超长、重复复制原始日志的摘要，即使生成成功，也可能无法腾出期望的后续空间。
 
-### 5. 选择能独立解释的历史片段
+---
+
+# 5. 选择能独立解释的历史片段
 
 把活动分支写成下面的条目序列。
 
@@ -741,7 +1460,7 @@ u2  用户：再查一下 target
 
 没有将“用户建议评估”写成“用户批准执行”。真实授权状态还需要独立于自然语言摘要的检查。
 
-#### 逐项手算另一种预算
+### 逐项手算另一种预算
 
 为上表的 `u1, a1, t1, a2, u2` 分别指定教学估值 `8, 10, 36, 12, 8`。假设 `keepRecentTokens = 30`，从后往前加。
 
@@ -750,11 +1469,15 @@ u2  用户：再查一下 target
 3. 再加入 `t1` 就达到 56，第一次跨过预算。该结果对应的调用在更早的 `a1`，不能从这里直接开头。
 4. 参照 `findProjectedCutPoint` 的候选搜索，在 `t1` 及其后找到下一个合法切点 `a2`，保留 `a2, u2`。因此这里实际保留 20，预算并不保证恰好等于保留量。
 
-这个例子按普通可见消息讨论，不包含上下文修复或特殊元数据。它与上一节手选 `u2` 的教学例子是两个不同的切分方案。`a2` 落在第一个用户任务中间，需要保留这次任务前半段的语义。若任务是“只检查版本，禁止安装”，丢掉前半段就可能丢掉关键约束。
+这个例子按普通可见消息讨论，不包含上下文修复或特殊元数据。它与本节开头手选 `u2` 的教学例子是两个不同的切分方案。`a2` 落在第一个用户任务中间，需要保留这次任务前半段的语义。若任务是“只检查版本，禁止安装”，丢掉前半段就可能丢掉关键约束。
 
 **反例**　有人提出“只保留最后两行”作为通用方案。若最后两项正好是第二个工具的结果与一个自然语言回答，第一个结果可能被保留在摘要中，第二个结果却缺少对应调用。固定条数忽略了消息角色的依赖关系，压缩时应先找合法边界。
 
-### 6. 一次压缩的完整生命周期
+---
+
+# 6. 一次压缩的完整生命周期
+
+## 6.1 会话、历史、摘要模型之间的交互
 
 ```mermaid
 sequenceDiagram
@@ -772,6 +1495,8 @@ sequenceDiagram
     H-->>S: 重建下一次请求所需上下文
 ```
 
+## 6.2 从材料选择到重新构建
+
 把流程分成可观察的五个步骤。
 
 1. **选择材料**。从当前路径和有效投影出发，排除不该继续使用的内容。关心的顺序是任务与工具关系。
@@ -780,9 +1505,114 @@ sequenceDiagram
 4. **记录检查点**。成功后把摘要、压缩前用量、保留起点等写成新条目。不要把“准备成功”当成“已经记录”。
 5. **重新构建**。从新检查点和保留区生成后续上下文，再经过模型兼容转换。压缩是否有用，最终还要看请求里的信息是否足以继续任务。
 
-### 7. 源码精读 · 五个断点定位压缩问题
+---
 
-读 [prepareCompaction](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/compaction/compaction.ts#L861-L924)，标出 `previousSummary`、`messagesToSummarize`、`turnPrefixMessages` 的来源。前者给出已有摘要，第二项代表需要压缩的较早历史，第三项用于被拆开的用户任务前缀。若当前没有足够的新内容，准备阶段可以直接返回空。再读 [compact](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/compaction/compaction.ts#L954)，区分模型生成摘要和写入管理器两个操作。
+## 6.3 再压一次时，上一份摘要去了哪里？
+
+第一次压缩前，有“只读”和“查目标”两条用户消息。用短标签 b 代表第二条的真实条目 ID。把它作为保留起点，得到第一份检查点。
+
+```text
+记录顺序    只读 → b → 摘要一
+模型侧材料  摘要一 → b
+```
+
+现在加入 c “查部署平台”。假设第二次选择从 c 保留，摘要模型需要知道两件事。旧摘要说的是“仅评估，禁止修改”。上一轮保留的 b 给出目标调查任务。只有在另有可信证据时，才能进一步写出目标已经确认为 ES2020。
+
+```text
+记录顺序    只读 → b → 摘要一 → c → 摘要二
+模型侧材料  摘要二 → c
+```
+
+这里省略了系统上下文等其他材料。实验二手工给出“目标 ES2020”这个已知条件，方便观察重建顺序。真实产品不能根据“查目标”这一条请求推断具体值。如果把用户提出的检查事项写成已核实的结果，后续代理即使完全服从摘要也会做出错误判断。
+
+---
+
+# 7. 从事件系统观察压缩与恢复
+
+## 7.1 正常完成的自动压缩
+
+对照 [自动压缩的准备阶段](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/agent-session.ts#L3372-L3396)，准备结果为空时函数会在发出开始通知之前返回。越过阈值只能解释为何发起检查。
+
+```text
+compaction_start       reason = threshold
+  … 核对中止信号、调用扩展或默认摘要逻辑 …
+  … 追加检查点、重建投影 …
+session_compact        扩展侧通知，有相应运行器和已保存条目时
+compaction_end         result、aborted、willRetry
+```
+
+这条线同时标出会话事件和扩展事件。普通 `session.subscribe` 监听者不应要求收到扩展侧的所有通知。若在实验中只调用 `manager.appendCompaction`，也不会经过上面那段会话编排。
+
+## 7.2 三种相似的界面现象
+
+| 用户观察 | 先查哪条证据 | 解释 |
+|---|---|---|
+| 点了按钮但没出现摘要 | 触发入口、有效材料、错误 | 可能准备阶段就没有可概括的内容 |
+| 显示压缩结束却没有新检查点 | `aborted`、错误及旧检查点 ID | 结束也可能表示取消或失败 |
+| 已产生新摘要，仍未继续回答 | `willRetry`、中止和后续运行 | 是否继续还要看外层控制流 |
+
+**定位题**　监控只计数 `compaction_start`，能作为“压缩节约了多少 token”的指标吗？不能。需要在成功结果上比较压缩前后的用量依据，还应单列摘要调用本身的成本。
+
+---
+
+# 8. 源码精读：沿着一条主线阅读
+
+先求可信的用量，再判断触发条件。把边界从一个 token 数换成条目 ID，最后检查这个 ID 何时写进会话。这里的五个位置分别可能出现估算、阈值、切分、丢证据和未落盘的问题。
+
+以下代码节选自对应链接的 v1.12.0 源码，统一了缩进。`// …` 表示中间省略的行。片段依赖所在函数的局部变量，请在源文件中对照阅读。
+
+---
+
+## 8.1 阅读点一：为什么旧用量会失效？
+
+源码：[`compaction.ts` · 第 226–261 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/compaction/compaction.ts#L226-L261)
+
+在 `estimateProjectedContextTokens` 前半段找到最近一份可用 usage 所对应的原始条目 `usageEntryId`，再追踪这份用量何时失效。
+
+```typescript
+/** Estimate projected context without trusting usage captured before a later edit or compaction. */
+export function estimateProjectedContextTokens(
+    projection: SessionProjection,
+    branchEntries: SessionEntry[],
+): ContextUsageEstimate {
+    const estimate = estimateContextTokens(projection.messages);
+    if (estimate.lastUsageIndex !== null) {
+        let projectedMessageIndex = 0;
+        let usageEntryId: string | undefined;
+        for (const entry of projection.entries) {
+            const nextMessageIndex = projectedMessageIndex + entry.messages.length;
+            if (estimate.lastUsageIndex < nextMessageIndex) {
+                usageEntryId = entry.sourceEntry.id;
+                break;
+            }
+            projectedMessageIndex = nextMessageIndex;
+        }
+
+        const usageEntryIndex = usageEntryId ? branchEntries.findIndex((entry) => entry.id === usageEntryId) : -1;
+        let latestInvalidatingEntryIndex = -1;
+        for (let i = branchEntries.length - 1; i >= 0; i--) {
+            const entry = branchEntries[i];
+            if (entry.type === "context_edit" || entry.type === "compaction") {
+                latestInvalidatingEntryIndex = i;
+                break;
+            }
+        }
+        if (usageEntryIndex > latestInvalidatingEntryIndex) return estimate;
+    }
+
+    const currentSystem = getCurrentSystemMessage(projection.messages);
+    let tokens = currentSystem ? estimateTokens(currentSystem) : 0;
+    for (const message of projection.messages) {
+        if (message.role !== "system") tokens += estimateTokens(message);
+    }
+    return { tokens, usageTokens: 0, trailingTokens: tokens, lastUsageIndex: null };
+```
+
+设旧的模型响应在路径下标 3，记录的窗口用量为 70，尾部新消息估算为 11。如果没有后续上下文编辑，旧估算可组成 81。如果下标 4 恰好有一次压缩，旧请求对应的可见材料已经改变。
+
+**观察问题**　下标 3 能通过 `usageEntryIndex > latestInvalidatingEntryIndex` 的判断吗？
+
+**解读**　3 不大于 4。函数转向估算当前系统消息和投影中的非系统消息，并把 `lastUsageIndex` 设为 `null`。如果下标 5 又有一份有效响应，且之后没有进一步编辑，就可以重新利用后者。
 
 在源码中依次设置下列观察点。即使没有完整构建环境，也能在浏览器里顺着变量查找。
 
@@ -794,9 +1624,164 @@ sequenceDiagram
 | `prepareCompaction` | 旧摘要、需要概括的材料、被切开的任务前缀 | 新摘要漏掉上一次保留区中的事实 |
 | `appendCompaction` 与重建 | 摘要 ID、第一条保留记录、重建后的角色 | 把物理追加顺序当成请求顺序 |
 
+---
+
+## 8.2 阅读点二：何时值得尝试自动压缩？
+
+源码：[`compaction.ts` · 第 267–270 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/compaction/compaction.ts#L267-L270)
+
+先把调用看成一个纯函数。标出三个直接参与算术的值，再找一个控制开关。
+
+```typescript
+export function shouldCompact(contextTokens: number, contextWindow: number, settings: CompactionSettings): boolean {
+    if (!settings.enabled) return false;
+    return contextTokens > contextWindow - settings.reserveTokens;
+}
+```
+
+当 `contextWindow=100`、`reserveTokens=20` 时，计算右侧得到 80。输入 80，比较式为假。输入 81，比较式为真。保持其他输入不变，关闭 `enabled`，会在第一行提前返回。
+
+**观察问题**　`keepRecentTokens` 为 30，把它调为 10，为什么这两个断言都不变？
+
+**解读**　这个参数根本没有出现在函数体内。它约束压缩后的近期材料选择。触发条件只为调用者提供一项判断依据，摘要生成还要经过后续准备。
+
+---
+
+## 8.3 阅读点三：如何把预算映射到消息边界？
+
+源码：[`compaction.ts` · 第 797–818 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/compaction/compaction.ts#L797-L818)
+
+沿用本讲第 5 节的五项序列，为它们依次写上从 0 开始的下标。此处只跟踪普通可见消息的候选选择。
+
+```typescript
+const cutPoints: number[] = [];
+for (let i = startIndex; i < endIndex; i++) {
+    const entry = entries[i];
+    if (entry.sourceEntry.type !== "compaction" && entry.messages.some(isCutPointMessage)) cutPoints.push(i);
+}
+if (cutPoints.length === 0) {
+    return { firstKeptEntryIndex: startIndex, turnStartIndex: -1, isSplitTurn: false };
+}
+
+let accumulatedTokens = 0;
+let exceededBudget = false;
+let cutIndex = cutPoints[0];
+for (let i = endIndex - 1; i >= startIndex; i--) {
+    const messageTokens = entries[i].messages.reduce((sum, message) => sum + estimateTokens(message), 0);
+    if (messageTokens === 0) continue;
+    accumulatedTokens += messageTokens;
+    if (accumulatedTokens >= keepRecentTokens) {
+        exceededBudget = true;
+        cutIndex = cutPoints.find((candidate) => candidate >= i) ?? cutPoints[cutPoints.length - 1];
+        break;
+    }
+}
+```
+
+假设普通候选下标是 `[0,1,3,4]`，当前一共有 5 项。倒序经过 4、3、2 时，累计分别为 8、20、56。超过 30 的位置是 2。`find(candidate => candidate >= i)` 在候选表中选出 3，回到下标 3 的助手消息。
+
+**观察问题**　把近期预算改成 20，再走一次，停在何处？
+
+**解读**　第二步恰好达到 20，满足 `>=`，候选仍为 3。这里的等号与上一节触发函数的严格大于不同。若有恢复编辑等特殊尾部，还要继续读后续修正，不能把这一段当成完整算法。
+
+---
+
+## 8.4 阅读点四：被切开的用户任务要怎样概括？
+
+源码：[`compaction.ts` · 第 878–903 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/compaction/compaction.ts#L878-L903)
+
+把已有摘要、完整早期任务和当前任务前缀分别装进三个容器。观察哪些内容用切片拿到，哪些内容单独提取。
+
+```typescript
+let previousSummary: string | undefined;
+let boundaryStart = 0;
+if (prevCompactionIndex >= 0) {
+    previousSummary = (projectedEntries[prevCompactionIndex].sourceEntry as CompactionEntry).summary;
+    // The canonical projection has already selected the previous compaction's retained tail.
+    boundaryStart = prevCompactionIndex + 1;
+}
+const boundaryEnd = projectedEntries.length;
+const tokensBefore = estimateProjectedContextTokens(projection, pathEntries).tokens;
+const cutPoint = findProjectedCutPoint(projectedEntries, boundaryStart, boundaryEnd, settings.keepRecentTokens);
+
+const firstKeptEntry = projectedEntries[cutPoint.firstKeptEntryIndex]?.sourceEntry;
+if (!firstKeptEntry?.id) return undefined;
+const firstKeptEntryId = firstKeptEntry.id;
+// …
+const historyEnd = cutPoint.isSplitTurn ? cutPoint.turnStartIndex : cutPoint.firstKeptEntryIndex;
+
+const messagesToSummarize = projectedEntries
+    .slice(boundaryStart, historyEnd)
+    .flatMap(getMessagesFromProjectedEntryForCompaction);
+const turnPrefixMessages = cutPoint.isSplitTurn
+    ? projectedEntries
+            .slice(cutPoint.turnStartIndex, cutPoint.firstKeptEntryIndex)
+            .flatMap(getMessagesFromProjectedEntryForCompaction)
+    : [];
+
+if (messagesToSummarize.length === 0 && turnPrefixMessages.length === 0) return undefined;
+```
+
+如果第一个保留项为 `u2`，前一项任务是完整历史。若改成 `a2`，前面的 `u1,a1,t1` 与 `a2` 属于同一用户任务，此时会通过 `turnPrefixMessages` 保留前缀材料。若此前已经压过一次，`previousSummary` 另行取出。
+
+**观察问题**　假设只有旧摘要，两个材料数组都为空，为什么这里返回 `undefined`？
+
+**解读**　没有新的材料可以概括。反复让模型改写同一份摘要会额外消耗额度，还可能让关键约束逐轮漂移。
+
+读 [prepareCompaction](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/compaction/compaction.ts#L861-L924)，标出 `previousSummary`、`messagesToSummarize`、`turnPrefixMessages` 的来源。前者给出已有摘要，第二项代表需要压缩的较早历史，第三项用于被拆开的用户任务前缀。若当前没有足够的新内容，准备阶段可以直接返回空。再读 [compact](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/compaction/compaction.ts#L954)，区分模型生成摘要和写入管理器两个操作。
+
+---
+
+## 8.5 阅读点五：何时才能说新检查点已写入？
+
+源码：[`agent-session.ts` · 第 3444–3482 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/agent-session.ts#L3444-L3482)
+
+进入默认摘要生成返回后的成功路径，追踪 `summary` 和 `firstKeptEntryId`。
+
+```typescript
+    summary = compactResult.summary;
+    firstKeptEntryId = compactResult.firstKeptEntryId;
+    tokensBefore = compactResult.tokensBefore;
+    usage = compactResult.usage;
+    details = compactResult.details;
+}
+abortController.signal.throwIfAborted();
+
+this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
+const newEntries = this.sessionManager.getEntries();
+this._refreshFinalizedContext();
+const estimatedTokensAfter = estimateMessagesTokens(this.sessionManager.buildSessionProjection().messages);
+// …
+const result: CompactionResult = {
+    summary,
+    firstKeptEntryId,
+    tokensBefore,
+    estimatedTokensAfter,
+    usage,
+    details,
+};
+this._emit({ type: "compaction_end", reason, result, aborted: false, willRetry });
+
+if (willRetry) return true;
+```
+
+1. 假设获得摘要二和保留 ID c，`tokensBefore` 为 84。此时只是得到了准备写入的数据。
+2. 最后核对中止信号，通过后才调用 `appendCompaction`。该条目改变会话历史。
+3. 刷新上下文，并针对新投影估算压缩后的用量。成功结果随 `compaction_end` 发出。
+
+**观察问题**　在追加前收到中止信号，能否把已生成的摘要当作恢复依据？
+
+**解读**　不能。应先查活动路径上的实际检查点。另一个方向也要留意，追加完成之后若后续处理失败，不能只凭界面没有成功通知判定历史完全没变。
+
 可以在交互会话使用 `/compact 保留项目路径和未授权的操作` 手动提出摘要重点。它会使用模型，可能消耗额度，不能保证所有约束都完好保留。下面使用可控的手工摘要观察数据结构。
 
-### 8. 实验一 · 分开验证阈值与检查点
+---
+
+# 9. 动手实验
+
+两个文件都不调用摘要模型。先观察是否满足触发条件，再手工构造已完成的检查点。这样可以把切分重建错误与摘要质量问题分开验证。
+
+## 实验一：分开验证阈值与检查点
 
 保存为 `11.mts`，执行 `node 11.mts`。实验刻意分成两部分。先验证纯函数，再通过真实会话管理器写入手工摘要，避开模型调用。两个用户条目用于隔离保留边界，`81` 是模拟用量。
 
@@ -838,7 +1823,7 @@ console.log(m.getEntries().length, projected.map(x => x.role))
 
 **逐行复核**　两个 `shouldCompact` 调用没有修改历史。`appendCompaction` 使用给定的文本直接写入检查点。最后两个断言分别从当前投影和完整历史两侧观察同一个会话。若误以为第一个条件一为真就自动生成摘要，可以把写入检查点那行暂时注释掉，看看两次纯函数调用是否让历史发生任何变化。
 
-### 9. 实验二 · 再压一次，追踪摘要的继承关系
+## 实验二：再压一次，追踪摘要的继承关系
 
 保存为 `11b.mts` 并执行 `node 11b.mts`。先预测：如果第二次从 `c` 保留，第一次保留的 `b` 还能以独立用户消息出现吗？第二份摘要里的只读约束由谁保证？
 
@@ -877,7 +1862,20 @@ console.log(text)
 
 检查两个相反的错误。第一，摘要丢掉仍有效的限制。第二，用户后来撤销了旧计划，摘要却一直保留它。第二个问题要求测试里同时提供“新的决定”和“被取代的决定”，检查新摘要清楚区分当前事实和过去提议。
 
-### 10. 工程思考 · 溢出发生时还来得及恢复吗？
+### 实验记录表
+
+| 实验输入 | 结构断言 | 语义观察 |
+|---|---|---|
+| 用量 80 和 81 | 返回 false 与 true | 无任何消息被修改 |
+| 第一次保留 `kept` | 摘要位于保留消息前 | 仍保留只读和声明版本 |
+| 第二次保留 `c` | 6 条原记录，3 条预期内容 | b 的信息需由摘要二承接 |
+| 删掉“禁止修改” | 消息角色仍可能相同 | 全文及行为约束需另测 |
+
+---
+
+# 10. 工程设计思考
+
+## 10.1 溢出发生时还来得及恢复吗？
 
 **正常提前压缩**　在下一次请求前，预算已接近模型窗口。应用可以主动检查、生成摘要，再发出下一次请求。
 
@@ -896,7 +1894,21 @@ console.log(text)
 
 再区分一个特例。模型因长度限制停止、响应里带有可能被截断的工具参数时，不能把截断参数当完整操作执行。应结合工具失败结果和实际调度分支判断后续行为，避免笼统地把所有长度问题都当成同一类压缩重试。
 
-### 11. 知识地图
+## 10.2 能否把“不要写入”只交给摘要模型？
+
+不能。压缩可能遗漏条件，后续输入也可能改变其解释。应用要把强制性限制保存在独立、可核对的授权状态中。测试时即使故意删掉摘要中的“只读”，工具后端也应继续拒绝未获批准的写入。
+
+## 10.3 频繁生成摘要是否一定节省成本？
+
+要比较摘要输入和输出的代价、后续请求减少的输入量、剩余调用次数及缓存影响。若马上就要结束任务，额外调用一次摘要模型未必值得。窗口可用性与总成本应分别监控。
+
+## 10.4 怎样发现摘要悄悄改变了事实？
+
+建立一组已知证据和禁止推断。声明值可以写成“清单声明”，不能写成“实际安装”。用户给出评估请求，不能写成批准。还要增加撤销场景，确认用户的新决定能替换旧建议。
+
+---
+
+# 11. 本讲知识地图
 
 ```text
 可见信息
@@ -906,27 +1918,57 @@ console.log(text)
 └── 恢复 → 审计记录仍可查 → 重建有效上下文 → 有条件重试
 ```
 
-### 12. 课后练习与参考答案
+---
 
-**课后练习**　① 切分时为什么不能只保留体积很小的工具结果？② 两份摘要都写着“TypeScript 5.8.3”，一份写“已安装”，另一份写“声明值”。哪个可由本项目的 package.json 支持？③ 失败后在日志里仍看到过长响应，能否断定下一次请求仍包含它？
+# 12. 课后练习
+
+## 12.1 基础理解题
+
+窗口为 4096，预留 1024，当前用量为 3072。是否触发？若再加 1 且开关关闭呢？
 
 <details>
-<summary>参考答案</summary>
+<summary>参考答案与讲解</summary>
 
-① 工具调用与结果有配对关系，孤立结果缺少调用依据。② 这里只能证明声明值。安装状态需要独立观测。③ 不能。先确认当前活动分支、压缩检查点和省略编辑，再检查经过变换后的请求。只在日志里找到某项不能说明该项最终被发送。
+阈值是 3072，等于时不触发。增加到 3073 本应满足算术条件，但关闭开关时函数提前返回假。
 
 </details>
 
-**综合练习**　对以下摘要做评审。“项目已使用 TypeScript 5.8.3，批准升级 ES2022”。已知证据只有声明版本、当前编译目标和一条“请评估”的用户请求。把它改写成可继续使用的摘要，列出仍需从外部核实的事实。
+## 12.2 架构分析题
+
+在原始日志里仍然搜到一段失败响应，如何判断下一次模型请求里有没有它？
 
 <details>
-<summary>参考改写</summary>
+<summary>参考答案与讲解</summary>
 
-项目的 package.json 声明 TypeScript 5.8.3。已观察到目标 ES2020，用户希望评估 ES2022，尚未批准写入。需要核实实际安装版本、继承配置、部署运行时及升级风险。没有足够证据声称已经执行修改。
+先定位当前叶节点及路径，再核对最近一次压缩和上下文编辑，查看有效投影。最后检查请求前的变换以及模型兼容转换。原始记录存在只能证明历史中有此材料。
 
 </details>
 
-### 13. 源码阅读清单
+## 12.3 执行过程推演题
+
+第一次保留 b，追加 c，第二次保留 c，再追加“列出风险”。列出重建结果。若摘要二忘记“只读”，b 会自动补回这条限制吗？
+
+<details>
+<summary>参考答案与讲解</summary>
+
+结果是摘要二、c、最后的问题。旧摘要与 b 已不再作为单独的这组消息出现。遗漏约束不能指望重建补救，需要摘要校验和独立授权状态。
+
+</details>
+
+## 12.4 开放思考题
+
+评审摘要“项目已安装 TypeScript 5.8.3，已批准升级 ES2022”。目前只有声明值、当前目标以及评估请求。将其改成可继续工作的摘要。
+
+<details>
+<summary>参考答案与讲解</summary>
+
+可写“清单声明 TypeScript 5.8.3，当前目标为 ES2020。用户要求评估 ES2022，尚未批准写入。需核对实际安装版本、继承配置和部署运行时”。关键是标明证据来源、当前授权和待查事实。
+
+</details>
+
+---
+
+# 13. 本讲源码阅读清单
 
 | 阅读入口 | 关注的问题 |
 | --- | --- |
@@ -936,13 +1978,19 @@ console.log(text)
 | [准备摘要](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/compaction/compaction.ts#L861-L924) | 上次摘要、早期材料、用户任务前缀分别从哪来 |
 | [二次压缩测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/test/compaction.test.ts#L541-L588) | 保留边界移动后如何处理旧消息 |
 
-### 14. 本讲总结
+---
+
+# 14. 本讲总结
 
 历史记录保留发生过的事情，有效上下文选择仍可使用的部分，实际请求经过最后的变换与协议适配。压缩包含预算检查、边界选择、事实提炼、检查点写入和重建。每个步骤都有独立失败方式，尤其要检查“未授权”和“尚未确认”等否定信息。
 
 **过关标准**　能说出 `reserveTokens` 和 `keepRecentTokens` 的不同用途，给出一个非法切分点，并解释为什么原始历史、当前上下文及实际请求的长度可以不同。
 
-### 15. 下一讲预告 · 两个方案能否共享一段历史？
+---
+
+# 15. 下一讲预告
+
+## 两个方案能否共享一段历史？
 
 假设方案 A 主张保留 ES2020，方案 B 希望评估 ES2022。二者共有的早期事实应该复用，后续判断需要分开。下一讲从真实 JSONL 记录重建两条路径，并把其中一条保存为独立会话。
 
@@ -950,22 +1998,47 @@ console.log(text)
 
 <a id="lesson-12"></a>
 
-## 第 12 讲 · JSONL、会话树和恢复
+# 第 12 讲：JSONL、会话树和恢复
 
-> **Pi Agent 框架深度解析 · 从极简内核到可扩展 Agent**
-> 第四阶段 · [Pi v1.12.0](https://github.com/earendil-works/pi/tree/v1.12.0/packages) · ★★★★☆ · 120 分钟
+> **课程名称**：《Pi Agent 框架深度解析：从极简内核到可扩展 Agent》  
+> **课程阶段**：第四阶段 · 把运行时组装成编程助手  
+> **源码版本**：[Pi v1.12.0](https://github.com/earendil-works/pi/tree/v1.12.0)  
+> **预计学习时间**：120 分钟  
+> **难度等级**：★★★★☆
 
-### 0. 导读 · 回到昨天的讨论，工作区会跟着恢复吗？
+---
+
+## 0. 本讲导读
+
+**回到昨天的讨论，工作区会跟着恢复吗？**
 
 你在旧会话里选中昨天的消息，当时的编译目标是 ES2020。新的助手却从文件里读到 ES2022。哪一边出了问题？这个现象要求我们把对话路径、磁盘日志和项目文件三种状态分开理解。
+
+### 0.1 学习目标
+
+完成本讲后，你应该能够独立完成以下任务。
 
 - [ ] 用一份 JSONL 样本辨别会话头、条目和父子关系。
 - [ ] 根据当前叶节点手工还原路径，解释完整日志与模型上下文的差异。
 - [ ] 通过两个磁盘实验验证切分支、重新打开和另存会话分别改变了什么。
+- [ ] 定位初次写文件、内存回滚、移动指针和另存会话的四个位置。
+- [ ] 能区分底层管理器调用与上层导航事件。
+- [ ] 给出一份包含历史证据、当前文件和未决问题的恢复报告。
 
-**时间安排**　画树与解析 JSONL 20 分钟，源码精读 35 分钟，重新打开和另存实验 45 分钟，恢复演练与总结 20 分钟。
+### 0.2 本讲学习路线
 
-### 1. 放弃一条方案意味着删除它吗？
+| 环节 | 内容 | 时间 |
+|---|---|---:|
+| 第一部分 | 转向和保留旧方案 | 10 min |
+| 第二部分 | 真实 JSONL 与父指针 | 15 min |
+| 第三部分 | 持久化、复制、恢复 | 15 min |
+| 第四部分 | 事件与故障窗口 | 15 min |
+| 第五部分 | 追加、回溯与重连源码 | 25 min |
+| 第六部分 | 两个磁盘实验和恢复演练 | 40 min |
+
+---
+
+# 1. 放弃一条方案意味着删除它吗？
 
 用户先考虑保留 ES2020，接着想回到最初的问题，独立评估 ES2022。若把全部记录按时间发送，第二个方案可能继承第一个方案的结论。需要记录的是“这条消息接在哪个前提后面”。
 
@@ -983,7 +2056,9 @@ Pi 的持久会话以 JSONL 形式保存，每行一个 JSON 对象。首行是�
 
 产品还希望用户以后能回到 A。若选择 B 时删除 A，历史无法恢复。若保留 A 但每次都把它发给模型，B 又受到了污染。树结构把这两个目标分开：保留记录，在准备请求时选择需要的路径。
 
-### 2. 观察真实日志，而不是猜测结构
+---
+
+# 2. 观察真实日志，而不是猜测结构
 
 下面是第一个持久化实验的一次实际输出。运行时目录、时间和生成的 ID 会随实验改变。每行都能单独解析。先不看后文，找到方案 B 的父节点。
 
@@ -1007,7 +2082,9 @@ Pi 的持久会话以 JSONL 形式保存，每行一个 JSON 对象。首行是�
 
 将样例中的两个时间字段也分开来看。外层 `timestamp` 是条目写入的时间表示，消息内部也可能携带模型请求或输入自身的时间字段。某些事件会晚于它们所描述的内容才写入。即使时间精度足够高，也没有理由用时间戳代替父指针。
 
-### 3. 三种视图与一个活动指针
+---
+
+# 3. 三种视图与一个活动指针
 
 ```mermaid
 flowchart LR
@@ -1023,9 +2100,30 @@ flowchart LR
 
 **动笔计算**　向根、A、B 组成的树中，在 B 后追加一条用户消息 C。全量消息为 4，从 C 看到的路径是根、B、C。切到 A 后全量仍是 4，活动路径只剩根、A。撤销刚才的选择不需要删除 C。
 
-### 4. 持久化的一次往返
+---
+
+# 4. 持久化的一次往返
 
 对于新建的持久管理器，开始时只设置模型、推理级别或系统提示词，可以先在内存里累计。当出现用户或助手消息，管理器才真正写出新文件。查看 [首次写入与后续追加](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/session-manager.ts#L1190-L1215)，观察第一次如何写头和已有条目，以后如何追加单行。因此 `getSessionFile()` 能提供目标路径，不等同于已经有一份可用的对话记录。
+
+---
+
+# 5. 选择继续、转向还是复制
+
+| 目的 | 选择 | 容易误解的地方 |
+| --- | --- | --- |
+| 继续之前的同一会话 | 按路径打开，或在 CLI 选择历史会话 | “最近”未必是用户指定的那份 |
+| 在同一份文件内试另一条路径 | 树导航，底层可用 `branch` 改变叶 | 已放弃的分支仍保留 |
+| 把选择的历史复制到独立会话 | fork，参阅[会话管理示例](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/examples/sdk/11-sessions.ts) | 新会话独立于原文件，不隔离工作目录 |
+| 保留离开路径上的关键发现 | 分支摘要，参阅[分支摘要实现](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/compaction/branch-summarization.ts) | 需要标明哪些只是候选方案，避免混入未经确认的决定 |
+
+再看一种容易误会的需求。“把方案 A 分享给另一个同事，不要包含方案 B 的消息。”这时要沿 A 的父链检查实际导出内容，确保输出中没有来自 B 的注释、摘要或意外夹带的数据。切换当前叶并不会自动从原始文件中删除其他分支，直接共享原始日志可能暴露更多内容。
+
+---
+
+# 6. 一次会话从建立到恢复的完整生命周期
+
+## 6.1 追踪两条候选路径
 
 ```mermaid
 sequenceDiagram
@@ -1045,18 +2143,17 @@ sequenceDiagram
 
 逐条辨认哪些操作写了一行，哪些操作只改当前选择。若在选择根之后、追加 B 之前进程退出，重新打开时不能假定根仍然是最后保存的活动项。
 
-### 5. 选择继续、转向还是复制
+## 6.2 用同一组真实 ID 走完一次重启
 
-| 目的 | 选择 | 容易误解的地方 |
-| --- | --- | --- |
-| 继续之前的同一会话 | 按路径打开，或在 CLI 选择历史会话 | “最近”未必是用户指定的那份 |
-| 在同一份文件内试另一条路径 | 树导航，底层可用 `branch` 改变叶 | 已放弃的分支仍保留 |
-| 把选择的历史复制到独立会话 | fork，参阅[会话管理示例](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/examples/sdk/11-sessions.ts) | 新会话独立于原文件，不隔离工作目录 |
-| 保留离开路径上的关键发现 | 分支摘要，参阅[分支摘要实现](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/compaction/branch-summarization.ts) | 需要标明哪些只是候选方案，避免混入未经确认的决定 |
+1. **创建管理器**。它知道目标路径，有一个会话头，当前还没有任何用户消息。只拿到文件名不能证明文件已经出现。
+2. **追加根问题**。第 2 节样例的根 ID 为 `fddf9408`。它的父 ID 是 `null`。首次写文件包含头部和根。
+3. **提出 A**。新条目的父 ID 为 `fddf9408`，当前叶移动到 `43b5369d`。此时已存在的消息数是 2。
+4. **回到根**。`branch("fddf9408")` 改变下一次追加使用的父节点。既没有删掉 A，也没有增加一条“回到根”的消息。
+5. **提出 B**。新条目 `771e8d37` 同样指向根。索引中现在有 3 条消息，当前路径只有 2 条。
+6. **重新打开**。创建第二个管理器读取同一文件。样例中最后追加的是 B。沿父链得到 B 和根，反转后交给上层应用。
+7. **验证 A 仍可选择**。显式查询 `getBranch("43b5369d")`。它能返回另一条两项路径。只查询路径不会移动当前叶。
 
-再看一种容易误会的需求。“把方案 A 分享给另一个同事，不要包含方案 B 的消息。”这时要沿 A 的父链检查实际导出内容，确保输出中没有来自 B 的注释、摘要或意外夹带的数据。切换当前叶并不会自动从原始文件中删除其他分支，直接共享原始日志可能暴露更多内容。
-
-### 6. 从写入到恢复的故障窗口
+## 6.3 从写入到恢复的故障窗口
 
 若 `appendMessage` 更新了内存指针但实际写盘失败，下一条消息会采用哪个父 ID？若继续使用未持久化的 ID，重启后无法重建路径。这正是维护内存与磁盘一致性需要关注的错误点。
 
@@ -1064,34 +2161,259 @@ sequenceDiagram
 
 实际排查可从一份只读副本开始。逐行解析、标记不可识别的记录、建立 ID 到父 ID 的索引、检查重复或缺失引用，再从选定叶尝试回溯。遇到缺口就报告无法确认的路径，切勿为了让图连起来擅自把未知父项指向上一行。
 
-### 7. 源码精读 · 五个关键位置
+---
 
-#### 阅读点一到三 · 追加、回滚和移动指针
+# 7. 从事件系统观察会话导航
 
-阅读 [SessionManager 追加条目](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/session-manager.ts#L1190-L1258) 和 [branch](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/session-manager.ts#L1629-L1644)。把以下过程写成三列笔记，列名为“叶指针、内存索引、文件追加”。
+## 7.1 更换父节点时，谁会收到通知？
 
-1. `appendMessage` 创建 ID，将当前叶作为新条目的 `parentId`。
-2. `_appendEntry` 更新条目列表和索引，将叶移到新条目。若持久化抛错，会尝试恢复内存状态，避免下一条消息引用不存在的父项。
-3. `branch(rootId)` 改变当前叶。未来的追加会以该节点为父。仅移动指针不会向 JSONL 追加新的对话内容。
-4. 重新打开历史时，`getEntries()` 可检查全量，`getBranch()` 可检查路径，`buildSessionContext()` 检查供会话使用的上下文。压缩或上下文编辑会让后两者的条目与消息数量不同。
+先区分两条入口。管理器的 `branch(id)` 直接更新叶指针。上层应用还要处理用户选中的目标、可选摘要、取消、重新构建上下文以及扩展通知。对照 [导航前事件](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/agent-session.ts#L4311-L4338)和[安装新上下文后的通知](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/agent-session.ts#L4380-L4419)。
 
-这里的内存恢复不等同于操作系统提供事务。进程突然断电、文件只写入半行等问题应另行测试。也要记住，切换会话历史不会还原已经写入的项目文件。
+```text
+上层导航请求
+  → 准备目标、旧叶与离开的路径
+  → 若注册了前置处理器，触发 session_before_tree
+      ├─ 返回 cancel → 导航取消
+      └─ 继续        → 可选摘要、更新指针及标签
+                      → 刷新上下文和工具
+                      → 触发 session_tree
+```
 
-#### 阅读点四 · 区分路径和投影
+用户在界面选中的条目与最后安装的叶未必是同一个 ID。例如带摘要导航时还会加入摘要条目。记录 `oldLeafId`、`newLeafId` 和可选的 `summaryEntry` 比“用户刚刚点了第几行”更能解释实际结果。
 
-在 [getBranch](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/session-manager.ts#L1519-L1549) 中先找到当前叶，再观察父节点查找过程。以第 3 节实验结果为输入，先手写预期，再跟实际输出比较。记录三件事。
+## 7.2 如何设计可靠的观察？
+
+| 入口 | 适合检查什么 | 不能直接推断什么 |
+|---|---|---|
+| `manager.branch(id)` | 前后叶 ID 和文件行数 | 所有上层导航事件都已发出 |
+| 应用层导航 | 前置决策、实际叶与摘要条目 | 工作区已回到过去版本 |
+| `SessionManager.open(file)` | 另一实例重建出的路径 | 上次退出时全部内存状态均已保留 |
+
+读完这张表再看实验一。如果安装了扩展监听器，却只调用了底层的 `branch`，看不到 `session_tree` 不能说明扩展处理器失效。
+
+---
+
+# 8. 源码精读：沿着一条主线阅读
+
+把每一行 JSONL 想成一个带身份和父引用的条目。沿着一次用户消息的生成、持久化、移动、回溯、复制继续阅读，注意类中方法的排列顺序与实际调用顺序不同。
+
+以下代码节选自对应链接的 v1.12.0 源码，统一了缩进。`// …` 表示中间省略的行。片段依赖所在函数的局部变量，请在源文件中对照阅读。
+
+---
+
+## 8.1 阅读点一：新条目为什么知道它的父节点？
+
+源码：[`session-manager.ts` · 第 1247–1257 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/session-manager.ts#L1247-L1257)
+
+把变量 `leafId` 写在纸张的一角。读第一个函数时先不要修改它，等进入 `_appendEntry` 才移动。
+
+```typescript
+appendMessage(message: Message | CustomMessage | BashExecutionMessage): string {
+    const entry: SessionMessageEntry = {
+        type: "message",
+        id: generateId(this.byId),
+        parentId: this.leafId,
+        timestamp: new Date().toISOString(),
+        message,
+    };
+    this._appendEntry(entry);
+    return entry.id;
+}
+```
+
+新会话里 `leafId=null`，追加根时生成一个独立 ID 并记录空父节点。追加 A 时，当前叶已经是根，因此 A 的 `parentId` 是根。`appendMessage` 返回的是新条目 ID，可以直接用来做后续导航。
+
+**观察问题**　若 A、B 的消息文本完全相同，会自动变成同一个节点吗？
+
+**解读**　不会。`generateId(this.byId)` 结合当前索引生成新条目标识。重复文本可以对应不同操作和不同路径。还要区分这里的 ID、会话头 ID、工具调用 ID，它们各自解决不同的关联问题。
+
+---
+
+## 8.2 阅读点二：落盘出错后，谁负责恢复内存指针？
+
+源码：[`session-manager.ts` · 第 1202–1238 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/session-manager.ts#L1202-L1238)
+
+从下面的 `_appendEntry` 开始，遇到 `_persist` 再回到上半段。先假设会话已经写出根和 A。
+
+```typescript
+_persist(entry: SessionEntry): void {
+    if (!this.persist || !this.sessionFile) return;
+
+    if (!this.flushed) {
+        if (!this._hasConversation()) return;
+        mkdirSync(dirname(this.sessionFile), { recursive: true });
+        const fd = openSync(this.sessionFile, "wx");
+        try {
+            for (const e of this.fileEntries) {
+                writeFileSync(fd, `${JSON.stringify(e)}\n`);
+            }
+        } finally {
+            closeSync(fd);
+        }
+        this.flushed = true;
+    } else {
+        appendFileSync(this.sessionFile, `${JSON.stringify(entry)}\n`);
+    }
+// …
+private _appendEntry(entry: SessionEntry): void {
+    const previousLeafId = this.leafId;
+    this.fileEntries.push(entry);
+    this.byId.set(entry.id, entry);
+    this.leafId = entry.id;
+    try {
+        this._persist(entry);
+    } catch (error) {
+        // Keep memory in line with the file: an entry that was not written must not become the
+        // parent of later entries, or the file would hold entries pointing to a missing parent.
+        this.fileEntries.pop();
+        // A later append at the same length would otherwise look covered by the cached session name.
+        this.sessionNameCache = undefined;
+        this.byId.delete(entry.id);
+        this.leafId = previousLeafId;
+        throw error;
+    }
+```
+
+1. 将叶从 A 移到新节点 X，并把 X 加入列表和索引。
+2. 若 `flushed` 为真，持久化分支尝试追加一条 JSON。若是第一次保存，前面还会检查是否已有对话，再写全部已有记录。
+3. 假设追加抛出异常。列表去掉 X、缓存失效、索引删除 X、当前叶回到 A，随后异常传给上层。
+
+**观察问题**　为什么恢复了 `leafId` 还必须清理 `byId`？
+
+**解读**　否则显式导航到 X 可能查到一个没有可靠持久化的节点。恢复内存一致性并不代表磁盘写具有事务性。若进程崩溃留下半行 JSON，仍需单独核验文件。
+
+---
+
+## 8.3 阅读点三：回到根问题和回到空会话有何差异？
+
+源码：[`session-manager.ts` · 第 1629–1643 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/session-manager.ts#L1629-L1643)
+
+选中另一条路径只需修改一个值，但这一个值将决定将来所有追加的祖先。
+
+```typescript
+branch(branchFromId: string): void {
+    if (!this.byId.has(branchFromId)) {
+        throw new Error(`Entry ${branchFromId} not found`);
+    }
+    this.leafId = branchFromId;
+}
+
+/**
+ * Reset the leaf pointer to null (before any entries).
+ * The next appendXXX() call will create a new root entry (parentId = null).
+ * Use this when navigating to re-edit the first user message.
+ */
+resetLeaf(): void {
+    this.leafId = null;
+}
+```
+
+假设已有 R → A。调用 `branch(R)` 再追加 B，得到 R → A 和 R → B。另一种操作是 `resetLeaf()` 再追加 C。此时 C 的父节点是 `null`，它自身成为另一个根。
+
+**观察问题**　给 `branch` 一个不存在的 ID，会不会静默新建一棵树？
+
+**解读**　不会。先检查索引，不存在就抛错，并且旧叶尚未改变。这与明确调用 `resetLeaf` 的语义不同。两种指针操作本身都没有调用持久化函数。
+
+---
+
+## 8.4 阅读点四：如何从索引还原一条对话路径？
+
+源码：[`session-manager.ts` · 第 1519–1550 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/session-manager.ts#L1519-L1550)
+
+按当前叶为 B、查询目标为 A 的条件执行 `getBranch(A)`。观察 `startId` 和最终结果。
+
+```typescript
+getBranch(fromId?: string): SessionEntry[] {
+    const path: SessionEntry[] = [];
+    const startId = fromId ?? this.leafId;
+    let current = startId ? this.byId.get(startId) : undefined;
+    while (current) {
+        path.push(current);
+        current = current.parentId ? this.byId.get(current.parentId) : undefined;
+    }
+    path.reverse();
+    return path;
+}
+// …
+buildSessionProjection(): SessionProjection {
+    return buildSessionProjection(this.getEntries(), this.leafId, this.byId);
+}
+
+buildSessionContext(): SessionContext {
+    const { messages, thinkingLevel, model } = this.buildSessionProjection();
+    return { messages, thinkingLevel, model };
+}
+```
+
+开始时 `fromId` 有值，优先使用 A。查找 A 入栈，再查根 R 入栈，得到 `[A,R]`。根没有父节点，退出循环。`reverse()` 得到 `[R,A]`。整个查询没有对 `this.leafId` 赋值。
+
+**观察问题**　查询完 A 后，直接调用 `buildSessionContext()`，就能得到 A 的上下文吗？
+
+**解读**　还不行。下半段投影使用管理器当前的 `leafId`，这里仍是 B。查询另一条路径与切换当前上下文是两个动作。
 
 - `getEntries()` 给出所有条目。程序除消息外还可能追加配置和自定义状态，不能在所有会话中把 `length` 解释为用户交互次数。
 - `getBranch()` 可按指定条目或当前叶得到一条路径。对照 [tree-traversal.test.ts](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/test/session-manager/tree-traversal.test.ts#L135-L176)，区分空会话与只有一条消息的情况。
 - `buildSessionContext()` 进入消息投影。若把第 11 讲的摘要写在 B 上，再转向 A 的路径，先问该摘要是不是 A 的祖先。若不在其路径上，就不能把它当成 A 的压缩检查点。
 
-#### 阅读点五 · 复制时为什么要修复父链？
+---
 
-**追到实现**　读 [createBranchedSession](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/session-manager.ts#L1682-L1728)。复制路径时如果跳过标签条目，原来以标签为父的节点必须重新链接。还要照顾引用该边界的压缩记录。这就是为什么从物理文件中随意截取几行很难得到一份有效的新会话。
+## 8.5 阅读点五：复制路径时，移除标签为什么还要重连引用？
 
-先手画根 → 标签 → 用户消息三个节点。若标签不进入副本，最后一项的父指针仍指向标签就无法回到根。修改其父指针才能形成完整路径。这个小例子也解释了为什么复制路径需要理解条目的业务含义。
+源码：[`session-manager.ts` · 第 1689–1718 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/session-manager.ts#L1689-L1718)
 
-### 8. 实验一 · 从同一文件重建两个选择
+手画 R → L → A → K。R 为根，L 为标签，A 为消息，K 为压缩条目。假设 K 的保留起点引用 L。
+
+```typescript
+// Filter out LabelEntry from path - we'll recreate them from the resolved map.
+// Because labels are real tree entries, later entries can be children of labels;
+// removing labels requires re-chaining the retained path to avoid orphaned subtrees.
+const pathWithoutLabels: SessionEntry[] = [];
+const replacementByLabelId = new Map<string, string>();
+const pendingLabelIds: string[] = [];
+let pathParentId: string | null = null;
+for (const entry of path) {
+    if (entry.type === "label") {
+        pendingLabelIds.push(entry.id);
+        continue;
+    }
+    for (const labelId of pendingLabelIds) {
+        replacementByLabelId.set(labelId, entry.id);
+    }
+    pendingLabelIds.length = 0;
+    pathWithoutLabels.push(
+        entry.type === "compaction"
+            ? {
+                    ...entry,
+                    parentId: pathParentId,
+                    firstKeptEntryId:
+                        entry.firstKeptEntryId === entry.id
+                            ? entry.id
+                            : (replacementByLabelId.get(entry.firstKeptEntryId) ?? entry.firstKeptEntryId),
+                }
+            : { ...entry, parentId: pathParentId },
+    );
+    pathParentId = entry.id;
+}
+```
+
+| 遍历项目 | `pathParentId` 处理后 | 关键变化 |
+|---|---|---|
+| R | R | 作为新路径第一个保留项 |
+| L | R | 记录待处理标签 ID |
+| A | A | 记录 L 到 A 的映射，A 的父节点改为 R |
+| K | K | K 的父节点为 A，保留边界从 L 调整到 A |
+
+**观察问题**　如果只重写父指针，不处理 `firstKeptEntryId` 会怎样？
+
+**解读**　消息树看似完整，压缩恢复却可能寻找一个已移除的边界。这里同时维护父引用和保留区引用。标签随后可按解析后的映射重建。复制路径需要理解日志的语义，直接截取若干行无法保证这些关系仍然成立。
+
+---
+
+# 9. 动手实验
+
+两个实验只会在临时目录写入教学日志。第一个验证同一文件中的不同路径，第二个验证不同文件的隔离。请分别保留根、A、B 的 ID 和两份文件路径。
+
+## 实验一：从同一文件重建两个选择
 
 保存为 `12.mts`，执行 `node 12.mts`。为了观察持久化，实验创建单独的临时目录。用三个用户条目模拟树结构，不需要实际调用模型。
 
@@ -1133,7 +2455,7 @@ console.log(restored.getSessionFile(), restored.getEntries().length)
 
 **结果解释**　变量 `m` 与 `restored` 是两个管理器。实验没有重启整个操作系统，而是在同一进程里从文件重新建立对象，检查磁盘序列化边界。若只在原对象上调用 `branch`，无从证明记录真的可以重建。
 
-### 9. 实验二 · 把方案 A 复制成独立会话
+## 实验二：把方案 A 复制成独立会话
 
 保存为 `12b.mts`，执行 `node 12b.mts`。这次关心两个独立的文件。先用变量 `original` 记住原文件的路径，再从方案 A 创建分支会话，追加一条验证计划。预测这条新消息该出现在哪个文件中。
 
@@ -1168,7 +2490,20 @@ console.log(paths)
 
 再检查两个文件中的会话头。新会话应有独立的会话身份。不要把新文件的存在与新 Git 分支或一份新项目副本混为一谈，实验没有复制项目目录。若两个会话后续都修改同一个文件，仍然需要第 10 讲讨论的冲突策略。
 
-### 10. 工程思考 · 选择历史，对照现实
+### 实验记录表
+
+| 检查动作 | 文件身份 | 预期路径或结果 |
+|---|---|---|
+| 指针从 A 转向根 | 不变 | 当前路径仅为根，A 仍可查 |
+| 追加 B 再打开 | 不变 | 根 → B |
+| 将 A 另存 | 改变 | 同一管理器切到新文件，沿 A |
+| 向副本追加验证计划 | 两份文件独立 | 原文件仍沿 B，新文件沿 A 继续 |
+
+---
+
+# 10. 工程设计思考
+
+## 10.1 选择历史，对照现实
 
 **故障题**　恢复方案 A 后，历史显示应保留 ES2020，但磁盘文件已经是 ES2022。系统应信任哪一个？
 
@@ -1181,7 +2516,21 @@ console.log(paths)
 
 写一份具体的恢复报告。第一段列出恢复的会话身份与所选路径，第二段说明重新读取的项目状态，第三段列出未核实的副作用。若旧消息显示“准备写入”而磁盘目前正好是预期内容，也不能单凭相同文本断定上次执行成功。其他进程也可能做过相同修改。
 
-### 11. 知识地图
+## 10.2 为什么新建会话不立即创建文件？
+
+如果仅打开设置就产生一份可见会话，历史列表会堆积空记录。如果一定等第一条助手回答才保存，首次请求失败时用户的问题可能丢失。把首次对话作为起点兼顾这两个场景。
+
+## 10.3 会话导航需要重新执行历史工具吗？
+
+恢复对话时可以利用已有的工具记录。重新执行写入、提交或通知会产生新的副作用。需要核实现状时，应该明确提出新的只读检查，保留检查时间和证据来源。
+
+## 10.4 为什么同一个会话文件不宜被多个写入者随意追加？
+
+每个管理器持有自己的叶与索引。两个管理器的下一条消息都可能指向各自记忆中的旧节点。即使每行 JSON 都能独立解析，最终合并的业务顺序也可能与用户认知不同。应在应用层协调写入所有权、刷新和冲突处理。
+
+---
+
+# 11. 本讲知识地图
 
 ```text
 会话恢复
@@ -1192,29 +2541,57 @@ console.log(paths)
 └── 操作层 → 打开原记录 / 树内转向 / 复制到新文件
 ```
 
-### 12. 课后练习与参考答案
+---
 
-1. 用户离开一个长分支，想保留发现而不把大量日志带到新路径。选用什么机制？
-2. 若两个分支都声称已完成修改，但当前工作区是第三种内容，应给出怎样的恢复报告？
-3. 怎样验证切换分支没有重新执行 `write`？
+# 12. 课后练习
+
+## 12.1 基础理解题
+
+一个会话头和三条消息共四行。当前叶为 B，A 与 B 同父。全部条目数、路径条目数分别是多少？
 
 <details>
-<summary>参考答案</summary>
+<summary>参考答案与讲解</summary>
 
-可以在导航时使用分支摘要，将离开路径上有用的事实带入另一条路径。注意保留来源并区分候选方案与事实。第二题应展示两条路径各自的历史结论和现有磁盘差异，明确未核实部分。第三题为工具写后端加计数器，在导航前后比较计数和文件内容。只检查最终文本可能漏掉“重复写入相同内容”。
+全部条目数是 3，会话头单独保存。当前路径为根和 B，共 2 项。若有压缩、配置项等其他记录，还必须把条目数与可见消息数分开。
 
 </details>
 
-**综合推演**　路径为 R → A → A1 和 R → B。先执行 `branch(A)`，随后追加 C。写出全量消息数量、当前路径和从 A1 回溯的路径。若只完成第一步就退出，上述结论中哪些不能成立？
+## 12.2 架构分析题
+
+希望离开一条很长的方案分支，保留结论而不把所有构建日志塞到新路径。如何组织？
 
 <details>
-<summary>参考答案</summary>
+<summary>参考答案与讲解</summary>
 
-追加后全量为 5，当前路径为 R → A → C，A1 路径仍为 R → A → A1。若没有追加 C，全量保持 4，C 的路径不存在。内存曾选中过 A 不保证重启后仍选中 A。
+可由上层导航生成分支摘要，将有用发现与来源带到目标路径。保留旧分支供追查。摘要写清时间、观察到的事实和未完成动作，不能把提议自动变成批准。
 
 </details>
 
-### 13. 源码阅读清单
+## 12.3 执行过程推演题
+
+已有 R → A → A1、R → B。执行 `branch(A)` 再追加 C。列出总量、当前路径和 A1 的路径。如果只完成第一步就退出呢？
+
+<details>
+<summary>参考答案与讲解</summary>
+
+追加后有 5 条，当前路径 R → A → C，查询 A1 仍为 R → A → A1。只移动指针就退出时仍为 4 条，没有 C，重开时也不能依赖此前只存在于内存的 A 选择。
+
+</details>
+
+## 12.4 开放思考题
+
+如何证明恢复历史没有重新执行 `write`？仅比较恢复前后的文件内容够吗？
+
+<details>
+<summary>参考答案与讲解</summary>
+
+在测试环境中给写后端加计数器或记录每次调用身份。比较导航前后的调用次数和文件内容，同时核对是否有新的运行被触发。只比较文件内容会漏掉重复写入相同文本的情况。
+
+</details>
+
+---
+
+# 13. 本讲源码阅读清单
 
 | 阅读入口 | 读完应能回答 |
 | --- | --- |
@@ -1224,7 +2601,9 @@ console.log(paths)
 | [新分支文件](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/session-manager.ts#L1682-L1728) | 为什么不能按行号截取日志？ |
 | [损坏记录回归测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/test/session-manager/file-operations.test.ts#L50-L122) | 如何区分跳过坏行与历史完整？ |
 
-### 14. 本讲总结与阶段验收
+---
+
+# 14. 本讲总结与阶段验收
 
 **本讲小结**　回到早先的条目改变的是上下文的一条父链，另存分支改变的是会话文件的身份。两者均不能替代对外部项目状态的核实。
 
@@ -1235,7 +2614,11 @@ console.log(paths)
 - 压缩前后可见消息对照。列出必须保留的授权范围、已核实事实与未知项。
 - 两条历史路径和磁盘文件的实际状态。明确哪些操作只改变会话，哪些操作产生了外部副作用。
 
-### 15. 下一讲预告 · 把审批变成可测试的程序决策
+---
+
+# 15. 下一讲预告
+
+## 把审批变成可测试的程序决策
 
 如果多个项目都需要在编译目标改变前拦住写入，分别在 UI、SDK 和命令行上重复实现容易遗漏。第 13 讲从一次被拒的写入出发，追踪扩展注册、决策、结果与审计之间的关系。
 
