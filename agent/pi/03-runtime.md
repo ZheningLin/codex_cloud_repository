@@ -1,15 +1,15 @@
 # 第三阶段 · 让模型、工具和用户输入协同工作
 
-如果让运行时只记录一句“已读取文件”，你无法判断文件究竟读过没有，也无法知道模型是否收到了结果。本阶段用四讲、八个实验形成一条可以检查的证据链。
+如果让运行时只记录一句“已读取文件”，你无法判断文件究竟读过没有，也无法知道模型是否收到了结果。本阶段分四讲，每讲安排两组主实验。我们会沿着一次项目检查记录请求、工具执行和回答，再逐步加入并发、用户修正和取消。
 
 | 讲次 | 关键问题 | 动手产物 |
 | --- | --- | --- |
 | [05](#lesson-05) | 运行时现在在忙什么？ | 状态观察器 |
-| [06](#lesson-06) | 为什么还有下一次模型请求？ | 带输入断言的两轮运行 |
-| [07](#lesson-07) | 两个工具先后返回，如何保证结果没串？ | 可控制执行次序的并发测试 |
+| [06](#lesson-06) | 为什么还有下一次模型请求？ | 自写双层循环与内核事件对照 |
+| [07](#lesson-07) | 三个工具先后返回，如何保证结果没串？ | 临时项目和可控制执行次序的并发测试 |
 | [08](#lesson-08) | 用户改主意了，哪一步能响应？ | 队列与取消实验 |
 
-继续使用[第二阶段的实验环境](02-models.md)。在同一目录新建下列 `.mts` 文件。示例可各自独立运行，使用 Pi v1.12.0 的真实内核、预设模型和内存工具。这样既无需登录，也可以逐条控制模型输出。这里不启动终端应用，因而不会出现应用层的 `agent_settled`。
+继续使用[第二阶段的实验环境](02-models.md)。在同一目录按顺序新建下列 `.mts` 文件。第 06、07 讲各有一个脚本会导入本讲前面写好的模块。我们使用 Pi v1.12.0、模拟模型和受控的样本数据，第 07 讲还会创建并自动清理一个临时项目。所有实验都无需登录。这里不启动终端应用，因而不会出现应用层的 `agent_settled`。
 
 <a id="lesson-05"></a>
 
@@ -20,9 +20,18 @@
 > **源码版本**：[Pi v1.12.0](https://github.com/earendil-works/pi/tree/v1.12.0)  
 > **预计学习时间**：120 分钟  
 > **难度等级**：★★★☆☆
+
 ---
 
 ## 0. 本讲导读
+
+第 04 讲里，我们已经可以从模拟流式服务接收工具参数、文本增量和最终消息。把这个消费者接到编辑器里，用户发来一句话。
+
+> 读一下 package.json，告诉我 TypeScript 的声明版本。
+
+你先后收到两次模型流的结束事件。第一次，模型说它需要读取文件。第二次，模型回答 `^6.0.0`。如果每收到一次 `done` 就把按钮从“停止”改成“发送”，用户会在什么时刻看到第一个可以点击的按钮？
+
+这个小问题会把我们从一条模型流带到整个 Agent 的生命周期。
 
 你正在实现一个 IDE 侧栏。上面显示“助手正在回复”，中间逐字显示内容，下面有一个“发送”按钮。测试同事报告了两个问题。
 
@@ -36,31 +45,100 @@
 - [ ] 解释为什么 `AgentMessage` 与送给模型的 `Message` 可以不同。
 - [ ] 在用户消息、工具和监听器的不同阶段预测 `AgentState` 的值。
 - [ ] 根据历史最后一条消息选择 `prompt()` 或 `continue()`。
+- [ ] 用取消信号中断一次续跑，验证下一次输入使用新信号。
 - [ ] 写出能区分“模型结束”和“Agent 空闲”的自动化测试。
 
 ### 0.2 本讲学习路线
 
-| 120 分钟 | 学习环节 | 完成标准 |
-| --- | --- | --- |
-| 15 分钟 | 还原侧栏故障 | 给出两个可验证的假设 |
-| 20 分钟 | 数据和职责 | 画出状态归属 |
-| 30 分钟 | 生命周期与源码 | 逐个事件预测字段 |
-| 40 分钟 | 两次实验 | 验证运行状态和模型输入 |
-| 15 分钟 | 工程复盘 | 设计不重复订阅的界面 |
+| 环节 | 内容 | 时间 |
+|---|---|---:|
+| 第一部分 | 从两条流回到同一次任务 | 10 min |
+| 第二部分 | 划分配置、历史与临时状态 | 15 min |
+| 第三部分 | 把模型事件变成可观察的 Agent 状态 | 15 min |
+| 第四部分 | 手推生命周期，试验继续、取消和重入 | 20 min |
+| 第五部分 | 对照源码定位状态更新 | 20 min |
+| 第六部分 | 两次实验与故障复盘 | 40 min |
+
+### 0.3 准备一个能离线运行的 Agent
+
+继续使用第 03、04 讲的 `model-lab`。从本讲开始，我们把第 02 讲自己写的 `run` 暂时放在一边，使用 `@earendil-works/pi-agent-core` 的 `Agent` 驱动同一个检查任务。上两讲的 `pi-ai` 仍然负责提供模型流。
+
+若单独阅读本讲，准备 Node.js 24（最低 22.19），在新目录里安装下面三个包。已安装相同版本的读者可以跳过。
+
+```bash
+mkdir model-lab
+cd model-lab
+npm init -y
+npm install --ignore-scripts --save-exact @earendil-works/pi-ai@1.12.0 @earendil-works/pi-agent-core@1.12.0 @earendil-works/pi-schema@1.12.0
+```
+
+本讲有三个独立文件。第 7 节的 `05-lifecycle.mts` 让一次恢复的运行恰好停在模型请求入口。第 9 节的 `05-state.mts` 逐事件观察一次真实的工具调度，`05-projection.mts` 比较本地历史与发给模型的消息。模型使用内存脚本，不需要 API Key。只有标明文件名的完整代码需要保存。
 
 ---
 
-# 1. 用户看见最后一个字的那一刻
+# 1. 一条模型流结束之后，还有谁在工作？
 
-模型返回的最后一个文本增量抵达界面。用户看到了一句完整的话。如果你把“最后一个字已经出现”当作提交下一项工作的条件，就需要回答一个问题。你如何在那一刻知道后面不会再来一条工具调用？
+## 1.1 先给发送按钮接一个事件
 
-即使已经看到 `message_end`，也只能确认一条消息结束。工具请求本身也是助手消息的一部分，工作可能才刚开始。
+设想你已经从第 04 讲拿到模型流。下面是一个很容易写出来的界面处理片段。`view` 代表你的界面。
 
-模型的最后一个字已经出现在终端，但一位订阅者仍在保存运行统计。此时用户又提交一个任务。如果界面将“收到最后一个字”理解成“可以接受新任务”，就可能在活动运行尚未结束时启动第二个 `prompt()`。
+```typescript
+for await (const event of stream) {
+    if (event.type === "text_delta") view.append(event.delta)
+    if (event.type === "done") view.enableSend()
+}
+```
 
-这里有三个不同的时间点。最后一个文本增量到达时，完整助手消息还可能包含工具调用。`agent_end` 发出时，监听器还可能在工作。待监听器完成、内核运行清理结束，才真正进入空闲状态。
+对一句“你好”，它可能恰好能用。现在把任务换成读取文件，先沿时间轴走一遍。
 
-从这里开始，我们给同一次任务画两张图。一张记录用户看见的进度，另一张记录内核持有的任务。两个进度条原则上可以不同步。
+```text
+模型请求一     start → toolcall_start → … → toolcall_end → done(toolUse)
+本地程序                                                   ↓
+              查找 read → 检查参数 → 读取文件 → 保存 toolResult
+模型请求二                                                   ↓
+              start → text_start → … → text_end → done(stop)
+```
+
+第一条流结束时，模型已经把 `read("package.json")` 表达清楚了。此时读取函数甚至可能还没开始工作。界面却已经让用户提交下一项任务。这个缺陷和参数解析是否正确毫无关系。
+
+## 1.2 改成等待最后一条助手消息呢？
+
+再把按钮的判断改成“收到助手消息，而且里面有文字”。模型可能先说“我来检查”，随后在同一条消息里给出工具调用。即使这一条消息只有答案，上一讲的消费者也只能确认模型完成了一次响应。保存统计、通知其他观察者等动作可能还没结束。
+
+现在换一张时间轴，跟踪用户的这一次工作。
+
+```mermaid
+sequenceDiagram
+    actor U as 用户
+    participant A as Agent
+    participant M as 模型服务
+    participant T as read 工具
+    participant V as 界面和记录器
+    U->>A: prompt 查询版本
+    Note over A: isStreaming 变为 true
+    A->>M: 第一次请求
+    M-->>A: done，toolUse
+    A->>T: 读取 package.json
+    T-->>A: 返回清单
+    A->>M: 第二次请求，带回结果
+    M-->>A: done，stop
+    A->>V: agent_end
+    V-->>A: 最后一个监听器处理完毕
+    Note over A: isStreaming 变为 false
+    A-->>U: prompt 完成
+```
+
+一个有意思的现象是，读取本地文件时，模型可以完全没有数据传输，但 `agent.state.isStreaming` 仍然为真。在这里，它描述整个底层运行是否仍在处理工作。
+
+## 1.3 我们真正想知道的三个问题
+
+| 界面上的问题 | 观察什么 | 不能单凭什么判断 |
+| --- | --- | --- |
+| 当前这段文字要继续刷新吗 | `message_update`、`message_end` | 是否已经出现句号 |
+| 哪个工具还在处理 | `pendingToolCalls` 中的调用编号 | 历史里有没有同名工具 |
+| 此刻可以给这个 Agent 再发一条独立请求吗 | 是否仍有活动运行，外层等待何时完成 | 模型的某一次 `done` |
+
+本讲只讨论同一个内存 Agent。第 09 讲会把应用会话加回来。那时底层运行结束后，应用还可能继续恢复任务。
 
 ---
 
@@ -82,7 +160,7 @@
 
 本讲的 `Agent` 对象负责内存里的执行状态。页面怎样长期保存、何时在磁盘恢复，留到应用层的第 12 讲。在这里，切换项目可以先用“两个 Agent 各有一份自己的消息数组”来建模。
 
-## 在同一项目里重试一次
+## 2.1 在同一项目里重试一次
 
 假设第一次检查 `package.json` 时用户主动停止，第二次重新发起检查。历史中可能希望保留第一次取消的事实，但第二次工具不应该沿用第一次发出的取消信号。
 
@@ -93,6 +171,26 @@
 | 正在显示的增量文字 | 为新消息重新建立 | 两个运行可能恰好都从第 0 块开始 |
 | 取消控制器 | 创建新的实例 | 已取消的信号不能当作全新运行的信号 |
 | 未完成的工具 ID | 由新运行重新维护 | 恢复时需要单独调查旧操作是否生效 |
+
+## 2.2 为什么还需要把一部分信息留在 AgentState 之外？
+
+你可能打算把所有东西都放进一份 `state`，这样界面刷新时读它一次就够了。现在试着回答几个问题。
+
+- 切换项目后，刚才的订阅函数还应该继续接收事件吗？
+- 刚才那次请求的取消控制器能否写入文件，明天恢复使用？
+- 正在执行的工具有哪些，与用户排队要求下一步做什么，是同一张清单吗？
+
+第一个问题需要管理订阅关系。第二个问题涉及一次运行在本进程里的资源。第三个问题需要两种独立的数据结构。把它们统称为“状态”可以帮助讨论，但读代码时仍要找到各自的持有者。
+
+| 需要的信息 | 从哪里取得 |
+| --- | --- |
+| 消息、草稿和待处理工具编号 | `agent.state` |
+| 当前运行是否收到取消 | `agent.signal?.aborted` |
+| 是否有尚未取走的排队消息 | `agent.hasQueuedMessages()` |
+| 如何移除某个监听器 | 保存 `agent.subscribe(...)` 返回的函数 |
+| 当前这次工作何时结束 | 在外层等待 `prompt()`、`continue()` 或 `waitForIdle()` |
+
+空闲时 `agent.signal` 可以是 `undefined`。若要复盘取消，需要在运行期间取得当次信号，或在回调中保存当时的布尔值。
 
 ---
 
@@ -110,6 +208,47 @@ Agent 实例
 ```
 
 函数定义“怎样完成一段工作”，对象提供“当前这段工作是谁、进展到了哪里、还能做什么”的入口。因此只想验证主循环时，测试可以直接向低层函数传入事件回调。实现有状态的终端工具时，`Agent` 已经替你协调这些职责。
+
+## 3.1 从上一讲的调用入口接入 Agent
+
+上一讲创建一条流时，程序自己选择模型、构造上下文，然后遍历事件。在 Agent 中，我们把创建流的能力交给构造函数。先看第 9 节实验的骨架，省略响应脚本与工具定义。
+
+```typescript
+const agent = new Agent({
+    initialState: {
+        model: f.getModel(),
+        tools: [read]
+    },
+    streamFn: (model, context, options) =>
+        models.streamSimple(model, context, options)
+})
+```
+
+这里的 `f` 是第 03 讲用过的模拟服务句柄，`models` 是已经注册该服务的集合。`f.getModel()` 返回模型描述。`streamFn` 才是运行时每次需要模型时实际调用的函数。
+
+如果把 `streamFn` 改成返回上一讲模拟流式服务的同类事件流，只要履行相同的输入输出约定，状态观察器就可以继续使用。后面的实验选择 Faux Provider，便于给每次请求预先安排一条确定的响应。
+
+## 3.2 订阅一次，后面的每次运行都会收到事件吗？
+
+```typescript
+const off = agent.subscribe((event, signal) => {
+    console.log(event.type, agent.state.isStreaming, signal.aborted)
+})
+
+try {
+    await agent.prompt("查版本")
+} finally {
+    off()
+}
+```
+
+逐行读这段使用方式。
+
+1. `subscribe` 在实例的监听器集合里注册一个函数。第二个回调参数是此次运行的取消信号。
+2. `prompt` 启动工作。回调可能运行很多次，状态随着事件变化。
+3. 离开视图时调用 `off`。若把它留到下一个页面才处理，那么旧界面在离开后仍可能收到新事件。
+
+这里的 `await agent.prompt(...)` 完成后得到的是 `void`。想取答案，读取助手消息并检查停止原因。想连续显示变化，订阅事件。我们会分别做这两件事。
 
 ---
 
@@ -136,7 +275,7 @@ flowchart LR
 
 `AgentMessage` 包含模型消息，也允许应用通过类型扩展声明自定义消息。某些消息只服务于本地界面。如果直接把任意本地记录交给模型服务，可能无法编码。第 03 讲中的模型层只接受兼容消息，运行时通过 `convertToLlm` 完成这个边界上的转换。
 
-## 为什么监听器获得的往往是更新后的状态
+## 4.1 为什么监听器读到的状态已经更新了？
 
 假设 `tool_execution_start` 对应的 ID 是 `read-1`。心里演算下面两个顺序。
 
@@ -146,6 +285,38 @@ flowchart LR
 ```
 
 顺序 A 要求每个界面自行记住“刚刚通知的调用尚未进入状态”。顺序 B 让界面拿到事件之后可以直接借助状态渲染。Pi 使用后者。代价是观察者如果想知道事件发生前的值，需要自己保存上一份快照。
+
+## 4.2 把第 04 讲的一次增量放大
+
+模型流一次送来一个增量。假设服务把 `^6.0.0` 分成两段，先送 `^6.`，再送 `0.0`。以下只写关键字段，实际分片边界不固定。
+
+```text
+模型事件        text_delta，contentIndex=0，delta="0.0"
+Agent 事件      message_update
+                ├─ assistantMessageEvent.delta = "0.0"
+                └─ message.content[0].text     = "^6.0.0"
+AgentState      streamingMessage 的文本已经是 "^6.0.0"
+```
+
+一条事件同时提供两类数据。前者是**这次增加的部分**，后者是**到目前为止的整条消息**。一个界面如果每次都把后者追加到尾部，会显示 `^6.^6.0.0`。可以只追加增量，也可以用当前草稿覆盖同一个预览位置。
+
+接着是 `message_end`。原来预览的位置应该被完成项接替。若保留旧预览，再从 `state.messages` 绘制一份完成项，就会复现导读里的“回答出现两次”。
+
+## 4.3 从状态快照中看出发生了什么
+
+把下面这段记录放进事件监听器里。它是第 9 节观察器的最小形式。
+
+```typescript
+const state = agent.state
+const snapshot = {
+    busy: state.isStreaming,
+    history: state.messages.map(m => m.role),
+    draft: state.streamingMessage?.role,
+    pending: [...state.pendingToolCalls]
+}
+```
+
+为什么不直接 `snapshots.push(agent.state)`？看 [state 访问器](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent.ts#L285-L292)，返回的是实例正在维护的对象。把同一个对象保存十次，运行结束再展开，前面九份也可能显示最终状态。这里立刻提取角色、布尔值和 ID，既能还原那一刻，也不必复制用户文件。
 
 ---
 
@@ -167,7 +338,7 @@ flowchart LR
 
 模型看到的信息越少，有时越难完成任务。把整份 UI 状态都传给模型，又会带入无关或敏感信息。转换规则要能说明任务依据来自哪里，并为每类本地记录明确设置预期。
 
-## 实际输入从字符串到消息数组
+## 5.1 实际输入从字符串到消息数组
 
 当你执行 `await agent.prompt("查版本")`，输入字符串会经过一次包装。下面只显示与理解转换有关的字段。
 
@@ -184,6 +355,66 @@ flowchart LR
 时间戳 1 是示意值。若你的日志器只处理 `typeof content === "string"`，它就会漏掉这次输入。反过来，用户消息也可能直接使用字符串内容。分支判断要看实际类型，不能只依靠角色。
 
 这条消息和一个自定义通知的差异也很直观。自定义通知可能只有 `role`、`text` 和 `timestamp`，根本没有标准内容块。应用要明确决定它是否应该转换成模型可理解的消息。
+
+## 5.2 一条本地通知能否出现在模型输入里？
+
+看下面两份数据，假设应用已经声明 `notification` 这种自定义角色。
+
+```json
+[
+  {"role":"notification","text":"当前高亮行 12","timestamp":1},
+  {"role":"user","content":[{"type":"text","text":"请检查依赖"}],"timestamp":2}
+]
+```
+
+如果行号只供编辑器展示，转换后的输入只剩一项。
+
+```json
+[
+  {"role":"user","content":[{"type":"text","text":"请检查依赖"}],"timestamp":2}
+]
+```
+
+这里省略系统提示和工具。默认转换如何认识这两项？沿 [AgentMessage 的定义](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/types.ts#L372-L381) 找到下面一行。
+
+```typescript
+export type AgentMessage = Message | CustomAgentMessages[keyof CustomAgentMessages];
+```
+
+先读竖线左侧。所有模型消息都可以保存在 Agent 里。再读右侧。应用可通过声明合并，把编辑器事件等本地记录加入联合类型。多出来的消息在进入模型时必须有明确去向。
+
+[agent.ts · 39-47 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent.ts#L39-L47)
+
+```typescript
+function defaultConvertToLlm(messages: AgentMessage[]): Message[] {
+    return messages.filter(
+        (message) =>
+            message.role === "system" ||
+            message.role === "user" ||
+            message.role === "assistant" ||
+            message.role === "toolResult",
+    );
+}
+```
+
+对着列表逐项代入。`notification` 与四种角色都不相等，筛选掉。`user` 命中第二个条件，保留。这个函数返回一个新数组，本地历史仍有两项。
+
+**反过来想。** 如果用户问的是“解释我选中的行”，仅仅把通知过滤掉会丢失重要线索。应用首先要取得允许发送的选中内容，再把必要信息转换成模型理解的消息。传入一个行号，无法让远程模型自动看到本地文件。
+
+## 5.3 转换和保存会不会互相影响？
+
+```mermaid
+flowchart LR
+    A["Agent 历史，2 条"] --> B["循环快照，2 条"]
+    B --> C["可选 transformContext"]
+    C --> D["convertToLlm"]
+    D --> E["本例模型消息，1 条"]
+    E --> F["streamFn"]
+    F --> G["助手回答"]
+    G -->|"消息结束事件"| H["本地历史，3 条"]
+```
+
+这里没有压缩，也没有自定义的上下文变换。若观察到模型入口有 1 条、本地最后有 3 条，不要直接判定“模型丢了两条消息”。一条是只供本地展示的通知，另一条是本次请求发出后才生成的回答。比较长度时必须对齐时间点。
 
 ---
 
@@ -234,6 +465,24 @@ sequenceDiagram
 
 收到最后一个事件后，内核还要等待监听器返回。`finishRun` 再清理忙碌标记、临时消息和未完成 ID，并唤醒空闲等待者。界面应从回调之外等待这段流程，避免监听器等待自己。
 
+## 6.6 把控制权交还给用户之前，先看最后一条消息
+
+第 02 讲里 `run` 返回 `{answer, turn, history}`。现在用户直接操作 `Agent`，想在命令行输出一行回答，怎么办？
+
+```typescript
+await agent.prompt("查版本")
+const last = agent.state.messages.at(-1)
+if (last?.role === "assistant" && last.stopReason === "stop") {
+    const text = last.content
+        .filter(block => block.type === "text")
+        .map(block => block.text)
+        .join("")
+    console.log(text)
+}
+```
+
+这段示意只处理普通文本完成路径。若底层收到错误助手消息，`prompt` 仍可能正常结束，应用还要检查 `stopReason`、`errorMessage`。若本轮被要求在执行工具后停止，末项还可能是一条 `toolResult`。能再次提交、获得一条完整回答、文件读取成功，需要分开判断。
+
 ---
 
 # 7. 怎样判断当前允许哪些操作
@@ -270,6 +519,110 @@ sequenceDiagram
 这里说的是底层 `Agent` 的公开接口。上层应用对用户输入还有自己的预处理和排队策略。阅读 [continue 的分支](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent.ts#L397-L425) 时，注意它并没有对所有自定义消息逐一验证语义。应用定义了新的本地消息类型，就应同时定义恢复时的处理规则。
 
 有一个常见业务错误。页面恢复后先把最后的用户消息放进历史，又用相同文字调用 `prompt`。这会引入两条用户消息。若已经确认恢复点的最后一条用户消息尚未处理，可以考虑从记录继续。若历史停在完整的助手回复上，用户又有新要求，应将新要求作为新输入。先确定“已有记录最后一项代表什么”，再决定调用入口。
+
+## 7.3 把恢复、重入、取消和再次提交连在一起
+
+假设程序恢复了一条用户消息。新的用户输入还没到，模型也没有回答。我们希望确认三件事。
+
+1. 直接 `continue` 会使用这条现成的消息，不会再次添加它。
+2. 运行中调用 `prompt` 会被拒绝。`abort` 可以立刻改变本次运行的取消信号，但本次异步运行仍要完成收尾。
+3. 清理后可以重新提问，下一次请求不使用旧的取消信号。
+
+有一个测试技巧。我们不必知道模型多快。在 `streamFn` 的入口暂停，直到测试主动允许它继续。`entered` 意味着已经到达检查点，`release` 决定何时离开。
+
+新建 `05-lifecycle.mts`。
+
+```ts
+import assert from "node:assert/strict"
+import { Agent } from "@earendil-works/pi-agent-core"
+import { createModels, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai"
+
+const models = createModels()
+const f = fauxProvider()
+models.setProvider(f.provider)
+const entered = Promise.withResolvers<void>()
+const release = Promise.withResolvers<void>()
+const snapshots: string[][] = []
+const signals: AbortSignal[] = []
+
+const agent = new Agent({
+  initialState: {
+    model: f.getModel(),
+    messages: [{ role: "user", content: "查版本", timestamp: 1 }]
+  },
+  streamFn: async (model, context, options) => {
+    assert.ok(options?.signal)
+    signals.push(options.signal)
+    snapshots.push(context.messages.map(m => m.role))
+    if (signals.length === 1) {
+      entered.resolve()
+      await release.promise
+    }
+    return models.streamSimple(model, context, options)
+  }
+})
+
+const running = agent.continue()
+await Promise.race([entered.promise, running.then(() => {
+  throw Error("续跑提前结束，未进入模型入口")
+})])
+try {
+  assert.deepEqual(snapshots[0], ["user"])
+  await assert.rejects(agent.prompt("新的问题"), /already processing/)
+  assert.equal(agent.state.messages.length, 1)
+  agent.abort()
+  assert.equal(signals[0].aborted, true)
+  assert.equal(agent.state.isStreaming, true)
+  console.log("暂停处", signals[0].aborted, agent.state.isStreaming)
+} finally {
+  release.resolve()
+}
+await running
+await agent.waitForIdle()
+const stopped = agent.state.messages.at(-1)
+assert.ok(stopped?.role === "assistant" && stopped.stopReason === "aborted")
+assert.equal(agent.signal, undefined)
+assert.equal(agent.state.isStreaming, false)
+await assert.rejects(agent.continue(), /assistant/)
+
+f.setResponses([fauxAssistantMessage("可以继续")])
+await agent.prompt("再检查一次")
+const last = agent.state.messages.at(-1)
+assert.ok(last?.role === "assistant" && last.stopReason === "stop")
+assert.notEqual(signals[0], signals[1])
+assert.equal(signals[1].aborted, false)
+assert.deepEqual(snapshots[1], ["user", "assistant", "user"])
+console.log("两次入口", snapshots)
+console.log("两次信号", signals.map(s => s.aborted))
+```
+
+执行 `node 05-lifecycle.mts`，预期看到下面三组信息。
+
+```text
+暂停处 true true
+两次入口 [ [ 'user' ], [ 'user', 'assistant', 'user' ] ]
+两次信号 [ true, false ]
+```
+
+### 第一步：确认原来的用户问题没有重复进入历史
+
+`entered.resolve()` 唤醒测试代码，此时 `streamFn` 还在等待。第一份快照只有一个 user。接着我们故意在同一个实例上重入 `prompt`，观察错误和历史长度。任何一项失败，都可能意味着新的输入意外进入了原任务。
+
+### 第二步：同时读到两个 true
+
+第一项 `true` 说明这个信号已经发出取消通知。第二项 `true` 表示本次运行仍忙。`release.promise` 是我们自己设的等待点，它没有监听信号，因此取消请求不会自动让它结束。`finally` 负责放行，后续 `streamSimple` 接到已经取消的信号，返回带 `aborted` 的消息。第 08 讲会让等待本身响应取消。
+
+### 第三步：选择再次提交的入口
+
+收尾后，历史末尾已经是一条助手消息。没有排队输入时，`continue` 会拒绝。这里选择用 `prompt` 明确提交“再检查一次”。第二份快照既保留上一次取消的消息，也包含本次新输入。新旧两份信号各有自己的状态。
+
+### 故障推演
+
+| 只做一个改动 | 观察哪条检查 | 为什么 |
+| --- | --- | --- |
+| 把首个 `agent.continue()` 改成 `agent.prompt("查版本")` | 第一个角色数组出现两个 user | 第二次提交又构造一条输入 |
+| 删除 `agent.abort()` | 信号检查失败 | 解除等待只能让代码继续执行 |
+| 把 `await running` 放到 `release.resolve()` 前 | 互相等待，纸面分析即可 | 请求等待放行，外层却先等请求完成 |
 
 ---
 
@@ -489,81 +842,215 @@ agent_end 进入监听器       activeRun 存在，isStreaming = true
 
 双方都在等。查看 [waitForIdle](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent.ts#L359-L366)，它返回本次运行的 Promise，而解决这个 Promise 的方法在监听器完成后才能执行。把等待放在发起任务的外层，回调只记录要处理的动作。实验一会人为延长监听器，观察这个边界。
 
+## 8.6 阅读点六：取消之后，为什么原来的信号仍然为真？
+
+第 7 节保存了两份 `signal` 引用。追到开始运行时的几行。
+
+[agent.ts · 523-537 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent.ts#L523-L537)
+
+```typescript
+const abortController = new AbortController();
+let resolvePromise = () => {};
+const promise = new Promise<void>((resolve) => {
+    resolvePromise = resolve;
+});
+this.activeRun = { promise, resolve: resolvePromise, abortController };
+
+this._state.isStreaming = true;
+this._state.streamingMessage = undefined;
+this._state.errorMessage = undefined;
+```
+
+把第一次的控制器记作 C1。`agent.signal` 和传给模型的信号都来自 C1。随后看取消入口。
+
+[agent.ts · 349-357 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent.ts#L349-L357)
+
+```typescript
+/** Active abort signal for the current run, if any. */
+get signal(): AbortSignal | undefined {
+    return this.activeRun?.abortController.signal;
+}
+
+/** Abort the current run, if one is active. */
+abort(): void {
+    this.activeRun?.abortController.abort();
+}
+```
+
+调用 `abort` 之后，C1 的信号已取消，但这里没有直接清空 `activeRun`。为什么不能在这里把 `isStreaming` 也改成假？
+
+上一段实验还停在 `await release.promise`。如果此刻让第二次 `prompt` 进入，同一个 Agent 就会有两组异步回调试图写入同一份历史。只有等执行函数和监听器都退出后，清理本次运行才有意义。
+
+下一次运行又执行一次 `new AbortController()`，得到 C2。实验里保存的旧变量仍指向 C1，读它不会得到 C2 的状态。这就是两个引用可以分别显示 `true` 和 `false` 的原因。
+
+### 再考虑一条错误路径
+
+按照 [StreamFn 接口约定](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/types.ts#L24-L37)，正常的请求错误应在流中编码。若某个接入实现违反约定，在返回流之前直接抛错，查看 [handleRunFailure](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent.ts#L548-L564)。在正常的监听器能够处理错误事件的前提下，框架会构建失败助手消息，依次交给消息开始、消息结束、轮次结束和运行结束的处理逻辑。它和 `prompt` 入口因重入直接拒绝不同。前者是已启动运行的失败记录，后者连新的运行都没有建立。
+
 ---
 
 # 9. 动手实验
 
-## 实验一：捕捉最后一个监听器中的运行状态
+## 实验一：实现一个实时状态观察器
 
-**难度** ★★☆☆☆　**预计时间** 20 分钟　**前置条件** 依照阶段开头配置本地实验目录，无需 API Key。
+**难度** ★★★☆☆　**预计时间** 25 分钟　**前置条件** 本讲第 0.3 节的环境。
 
-新建 `05-state.mts`。运行前写下你期望得到的最后两行布尔值。
+### 步骤一：确定要记录的值
+
+本次使用第 03 讲的样例 `^6.0.0`。让读取工具对应编号 `read-1`，以便在两轮事件中一眼找到它。本地工具会返回一份清单，第二个脚本从清单中提取声明值。
+
+请先判断下面两处断点会看到什么。
+
+- `tool_execution_end` 中，待处理集合已经为空，历史里是否已经有工具结果？
+- `agent_end` 中，用户已看到答案，新的独立问题可以立刻进入吗？
+
+### 步骤二：写一个只读状态、不修改状态的监听器
+
+新建 `05-state.mts`。
 
 ```ts
 import assert from "node:assert/strict"
 import { Agent } from "@earendil-works/pi-agent-core"
-import { createModels, fauxProvider, fauxAssistantMessage } from "@earendil-works/pi-ai"
+import { obj, str } from "@earendil-works/pi-schema"
+import {
+  createModels, fauxProvider, fauxAssistantMessage, fauxToolCall
+} from "@earendil-works/pi-ai"
 
 const f = fauxProvider()
 const models = createModels()
 models.setProvider(f.provider)
-f.setResponses([fauxAssistantMessage("只读检查完成")])
+f.setResponses([
+  fauxAssistantMessage(
+    fauxToolCall("read", { path: "package.json" }, { id: "read-1" }),
+    { stopReason: "toolUse" }
+  ),
+  context => {
+    const result = context.messages.at(-1)
+    assert.ok(result?.role === "toolResult" && !result.isError)
+    assert.equal(result.toolCallId, "read-1")
+    const block = result.content[0]
+    assert.ok(block?.type === "text")
+    return fauxAssistantMessage(JSON.parse(block.text).dependencies.typescript)
+  }
+])
+
 const agent = new Agent({
-  initialState: { model: f.getModel() },
+  initialState: {
+    model: f.getModel(),
+    tools: [{
+      name: "read", label: "读取", description: "读取项目清单",
+      parameters: obj({ path: str() }),
+      async execute(id, args) {
+        assert.equal(id, "read-1")
+        assert.equal(args.path, "package.json")
+        return {
+          content: [{ type: "text", text: '{"dependencies":{"typescript":"^6.0.0"}}' }],
+          details: {}
+        }
+      }
+    }]
+  },
   streamFn: (m, c, o) => models.streamSimple(m, c, o)
 })
 
-let endBusy: boolean | undefined
-const off = agent.subscribe(e => {
+const atEnd = Promise.withResolvers<void>()
+const release = Promise.withResolvers<void>()
+function sample(event: string) {
   const s = agent.state
-  if (e.type === "message_end") {
-    assert.equal(s.messages.at(-1)?.role, e.message.role)
-    console.log(e.type, e.message.role, s.messages.length)
+  return {
+    event,
+    busy: s.isStreaming,
+    count: s.messages.length,
+    tail: s.messages.at(-1)?.role ?? "-",
+    draft: s.streamingMessage?.role ?? "-",
+    pending: [...s.pendingToolCalls].join(",") || "-"
   }
+}
+const rows = [sample("idle")]
+const off = agent.subscribe(async e => {
+  const row = sample(e.type)
+  rows.push(row)
+  if (e.type !== "message_update") console.log(Object.values(row).join(" "))
   if (e.type === "agent_end") {
-    endBusy = s.isStreaming
-    console.log("监听器内", endBusy)
+    atEnd.resolve()
+    await release.promise
   }
 })
-await agent.prompt("检查项目")
+
+const running = agent.prompt("TypeScript 声明版本？")
+await Promise.race([atEnd.promise, running.then(() => {
+  throw Error("没有等到 agent_end")
+})])
+try {
+  assert.equal(agent.state.isStreaming, true)
+  assert.ok(agent.signal)
+  await assert.rejects(agent.prompt("下一题"), /already processing/)
+} finally {
+  release.resolve()
+}
+await running
 await agent.waitForIdle()
 off()
-console.log("清理完毕", agent.state.isStreaming)
-assert.equal(endBusy, true)
-assert.equal(agent.state.isStreaming, false)
-assert.equal(agent.state.pendingToolCalls.size, 0)
-await assert.rejects(agent.continue(), /assistant/)
+rows.push(sample("idle"))
+console.log(Object.values(rows.at(-1)!).join(" "))
+
+const ends = rows.filter(r => r.event === "message_end")
+assert.deepEqual(ends.map(r => r.tail), ["user", "assistant", "toolResult", "assistant"])
+assert.deepEqual(ends.map(r => r.count), [2, 3, 4, 5])
+assert.ok(rows.some(r => r.event === "message_update" && r.draft === "assistant"))
+assert.equal(rows.find(r => r.event === "tool_execution_start")?.pending, "read-1")
+const finished = rows.find(r => r.event === "tool_execution_end")
+assert.equal(finished?.pending, "-")
+assert.equal(finished?.tail, "assistant")
+assert.equal(rows.at(-2)?.busy, true)
+assert.equal(rows.at(-1)?.busy, false)
+const last = agent.state.messages.at(-1)
+assert.ok(last?.role === "assistant" && last.stopReason === "stop")
+const text = last.content[0]
+assert.ok(text?.type === "text" && text.text === "^6.0.0")
 ```
 
-执行 `node 05-state.mts`。保留 `true → false` 这对观测。记录状态时优先保存布尔值、计数等当时的值。若每次都把 `agent.state` 引用存入数组，稍后读取可能看见同一对象的最新状态。
+### 步骤三：逐行核对一次运行
 
-**故障注入**　把订阅回调改成 `async`，在 `agent_end` 分支增加一次 100 毫秒等待。用计时器分别测量收到事件和 `prompt()` 返回的时间。接着删除等待，比较两次。真实应用中应将耗时的非关键统计交给独立处理流程，并明确失败时如何补偿。
-
-<details>
-<summary>自测 · 什么时候可以重开任务？</summary>
-
-收到 `agent_end` 可以记录底层运行的事件边界。若要确保所有被等待的监听器都结束，应在回调外等待当前 `prompt()` 或 `waitForIdle()`。若操作的是上层会话，须另行考虑自动恢复。对照 [官方异步订阅测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/test/agent.test.ts#L362-L434) 和 [finishRun](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent.ts#L566-L580)。
-
-验收时，再在事件表中加一列“上次完成消息的角色”。解释为何 UI 草稿和历史记录不应重复显示。
-
-</details>
-
-下面是空初始历史下的一次典型输出。
+执行 `node 05-state.mts`。日志列依次为事件、是否忙、历史长度、历史末项、临时消息、待处理 ID。下面摘出关键行。
 
 ```text
-message_end user 1
-message_end assistant 2
-监听器内 true
-清理完毕 false
+agent_start true 1 system - -
+message_end true 2 user - -
+message_end true 3 assistant - -
+tool_execution_start true 3 assistant - read-1
+tool_execution_end true 3 assistant - -
+message_end true 4 toolResult - -
+message_end true 5 assistant - -
+agent_end true 5 assistant - -
+idle false 5 assistant - -
 ```
 
-先只保留 `message_end` 日志，你将看不到末尾的忙碌区间。再恢复 `agent_end` 观察点，最后加上外层等待。两行布尔值同时出现，才说明这次测试覆盖了结束事件和清理后的状态。
+**为什么从 1 开始？** 第 7 节的纸面例子没有工具。这里注册了 `read`，初始 system 消息携带工具声明。它在监听器注册之前就存在，因此长度为 1，却没有相应的新增消息事件。
+
+**为什么两行工具事件的长度都是 3？** 它们改变的是待处理集合。直到下面的结果消息结束，长度才从 3 增加到 4。若在结束事件中按历史最后一项取文件内容，拿到的还是先前那条助手消息。
+
+**为什么最后两行只有 busy 改变？** 监听器在 `agent_end` 主动暂停。外层这时尝试提交新问题，重入检查拒绝它。`release.resolve()` 放行后，`finishRun` 清理实例，历史保持原样。这比人为延迟 100 毫秒再猜测时序更直接。
+
+### 步骤四：让错误显现
+
+| 改动 | 首先偏离预期的现象 | 定位 |
+| --- | --- | --- |
+| 把 `rows.push(row)` 改成只在 `message_end` 时记录 | 草稿和工具事件的断言失败 | 缺少中间状态，不能只采集历史提交 |
+| 把文件声明改成 `5.8.3`，保持断言 | 最后的文本断言失败 | 第二个脚本确实使用了文件 |
+| 令工具在返回正文前抛出异常 | 仍有结果消息，正常回答的断言失败 | 查看结果的 `isError`，再看脚本在读取前做了什么检查 |
+
+每次只改变一处，再恢复基线。额外尝试把 `agent_end` 的等待移到另一个订阅者中，分别在前后两个回调的入口打印编号。对照 [官方异步订阅测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/test/agent.test.ts#L362-L434)，确认下一个回调什么时候可以开始。
 
 ## 实验二：只向模型发送应该看到的内容
 
-**难度** ★★★☆☆　**预计时间** 20 分钟　**前置条件** 依照阶段开头配置本地实验目录，无需 API Key。
+**难度** ★★★☆☆　**预计时间** 15 分钟　**前置条件** 依照阶段开头配置本地实验目录，无需 API Key。
 
-新建 `05-projection.mts`。本次用 TypeScript 的声明合并为 Agent 增加 `notification` 角色。模型输入采用显式筛选，普通消息原样通过。先预测两个角色数组是否相同。
+### 步骤一：给本地历史增加一个新角色
+
+本次用 TypeScript 的声明合并为 Agent 增加 `notification` 角色。模型输入采用显式筛选，普通消息原样通过。先预测两个角色数组是否相同。
+
+新建 `05-projection.mts`。
 
 ```ts
 import assert from "node:assert/strict"
@@ -601,7 +1088,17 @@ assert.deepEqual(inputs, [["user"]])
 console.log("保留", roles, "送出", inputs)
 ```
 
+### 步骤二：对齐同一时点再比较
+
 执行 `node 05-projection.mts`。声明合并只扩展了编译时允许的类型。实际控制哪些消息可见的是 `convertToLlm`。`inputs` 在模型入口记录输入，`roles` 在运行完成后读取历史，因此后者还有最后那条助手回复。
+
+```text
+构造完成     本地 [notification]
+进入模型前   本地 [notification, user]     模型入口 [user]
+运行结束     本地 [notification, user, assistant]
+```
+
+### 步骤三：拿掉一行代码，再追问测试证明了什么
 
 **反例**　删除自定义 `convertToLlm` 再运行。若测试仍然通过，说明什么？查看 [defaultConvertToLlm](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent.ts#L37-L45)，它已经筛选系统、用户、助手与工具结果四类消息。然后改为只让系统消息通过。此时预设的回复仍可能是“收到”，但原本要求发送一条 user 的断言会失败。若只看助手回答，这个缺陷就被模拟脚本掩盖了。
 
@@ -738,34 +1235,63 @@ Agent 实例
 
 # 14. 本讲总结
 
-运行结束有多个可观察到的时刻。阅读模型流可以判断一条响应的状态，观察 `message_end` 可以确认历史新增一条消息，等待 `Agent` 清理才能确定它可以重新接受工作。保留完整历史和构造模型输入也属于两个不同的环节。
+从读取一份清单开始，我们把两次模型响应连成了一次可以观察、取消和继续的运行。
 
-验收时独立画出“提交任务 → 写入历史 → 通知界面 → 释放运行”的时间线，再把一个本地通知放到正确的位置。要求图上能看出它保留在哪里，以及为什么没进入模型请求。
+**第一，Agent 持有运行状态。** `messages` 保存完成记录，`streamingMessage` 暂存当前消息，`pendingToolCalls` 跟踪尚未结束的调用。
 
-最后核对两条不易察觉的状态变化。工具 ID 在结果消息写入历史之前就会从集合中删除。`agent_end` 在活动标记清除之前就可以发给监听器。任何需要重新提交或恢复历史的界面，都应针对这两个时间差做测试。
+**第二，内部历史可以多于模型输入。** 编辑器通知可以保留在本地，经过转换后，模型只接收它能理解且任务所需的消息。
+
+**第三，事件先更新状态，再通知监听器。** 工具结束时编号已经移除，结果要等自己的消息完成后才进入历史。
+
+**第四，提交与继续使用不同入口。** 新问题用 `prompt`，已保存的待处理输入可以用 `continue`。`abort` 通知本次运行取消，后续运行会取得新的信号。
+
+**第五，收到最后一个事件仍可能处于忙碌状态。** 外层等待监听器和运行清理完成，再让用户提交新的独立任务。
 
 ---
 
 # 15. 下一讲预告
 
-我们已经可以读出 Agent 正在忙，却还没有判断任务为什么会继续。下一讲把同一次运行拆成两个 Turn，用同一个 `read-1` 观察模型请求、工具执行、结果配对和下一次模型输入。
+## 第 06 讲：Agent Loop 源码深度解析
 
-[继续学习第 06 讲](#lesson-06)
+观察器记下两次 `turn_start`，用户却只点了一次发送。第一轮结束时，究竟是哪一行代码决定发起第二次模型请求？
+
+| 学习内容 | 要解决的问题 |
+| --- | --- |
+| `agentLoop` 与 `agentLoopContinue` | 从新输入和已有历史启动有什么不同？ |
+| 内外两层循环 | 工具结果、方向调整和后续任务各在哪里处理？ |
+| 消息回填 | 为什么同一个结果要追加到两份数组？ |
+| 收尾策略 | 哪些情况应该继续，哪些情况必须停止？ |
+
+下一讲将自己写一个能运行的双层循环，用事件日志和真实 Pi 内核对照，再让两者分别处理一次截断调用。
+
+[上一讲 · 第 04 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/02-models.md#lesson-04) · [课程总览](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/README.md) · [下一讲 · 第 06 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/03-runtime.md#lesson-06)
 
 ---
 
 <a id="lesson-06"></a>
 
-# 第 06 讲：Agent Loop 的内外两层循环
+# 第 06 讲：Agent Loop 源码深度解析
 
 > **课程名称**：《Pi Agent 框架深度解析：从极简内核到可扩展 Agent》  
 > **课程阶段**：第三阶段 · 让模型、工具和用户输入协同工作  
 > **源码版本**：[Pi v1.12.0](https://github.com/earendil-works/pi/tree/v1.12.0)  
 > **预计学习时间**：120 分钟  
 > **难度等级**：★★★★☆
+
 ---
 
 ## 0. 本讲导读
+
+上一讲的状态观察器留下了几行特别有意思的输出。
+
+```text
+tool_execution_end true 3 assistant - -
+message_end true 4 toolResult - -
+turn_end true 4 toolResult - -
+turn_start true 4 toolResult - -
+```
+
+最后两行，状态字段一项没变，运行却已经从一个 Turn 进入下一个 Turn。工具 ID 已经清空，文件内容也已经拿到了。为什么还要再问模型？
 
 同一个用户问题点击一次发送，日志却出现两次模型请求。团队担心触发了重复收费，希望在第二次请求前加一条去重规则。你会批准这次修改吗？
 
@@ -773,7 +1299,8 @@ Agent 实例
 
 ### 0.1 学习目标
 
-- [ ] 说明 `agentLoop`、`runAgentLoop` 和 `Agent.prompt` 的调用关系。
+- [ ] 说明 `agentLoop`、`agentLoopContinue` 及其回调入口的调用关系。
+- [ ] 自己实现双层循环，分别处理工具、调整消息、追加任务和显式继续。
 - [ ] 追出 `read-1` 的完整生命周期，区分请求、结果、事件和模型输入。
 - [ ] 逐轮记录 `currentContext.messages` 与 `newMessages`。
 - [ ] 区分自然继续、显式继续和错误退出。
@@ -781,13 +1308,20 @@ Agent 实例
 
 ### 0.2 本讲学习路线
 
-| 120 分钟 | 核心活动 | 产出 |
-| --- | --- | --- |
-| 10 分钟 | 讨论“重复请求” | 判断假设 |
-| 25 分钟 | 还原内外循环 | 控制流图 |
-| 30 分钟 | 逐行跟踪消息 | 两份记录的时间线 |
-| 40 分钟 | 正常回填与继续策略 | 两个可运行实验 |
-| 15 分钟 | 停止与重试 | 评审意见 |
+| 环节 | 内容 | 时间 |
+|---|---|---:|
+| 第一部分 | 用一份日志反推调度条件 | 10 min |
+| 第二部分 | 区分四个入口，推导双层循环 | 15 min |
+| 第三部分 | 动手写调度器 | 25 min |
+| 第四部分 | 手动跟踪请求、事件和增量消息 | 10 min |
+| 第五部分 | 沿主线精读 Pi 源码 | 20 min |
+| 第六部分 | 运行对照实验，验证故障路径 | 40 min |
+
+### 0.3 本讲的三个比较对象
+
+继续使用第 05 讲建立的实验目录。第 5 节完成 `06-scheduler.mts`，它只借用消息类型，调度过程全部自己写。第 9 节用 `06-compare.mts` 把它和 Pi 的两个低层流入口并排运行。`06-edges.mts` 和 `06-continue.mts` 分别检查自写循环和有状态的 `Agent` 怎样处理继续请求。
+
+这次仍然读 `package.json`。让工具的实现和模型的决定尽量保持不变，我们才能把差异归因到调度行为。
 
 ---
 
@@ -800,6 +1334,38 @@ Agent 实例
 3. 模型回答了一句话，没有工具调用，但应用的复核规则要求再检查一次。
 
 只看“这条消息是否包含工具”无法对这三种情况作出正确决定。我们先为每个案例写一行预期，读完本讲再回来核对。
+
+## 1.1 用一个反例检查“没有调用就退出”
+
+假设检查任务要求回答后再给一份升级清单。下面是第 02 讲循环中的退出语句。
+
+```typescript
+if ("text" in action) return { answer: action.text, turn, history }
+```
+
+第一轮有调用，第二轮出现了用户想看的版本号。此刻执行 `return`，原来的函数就会把后续任务留在队列里。若反过来每一轮都立即取走“补清单”，模型刚收到文件内容就可能先处理另一个任务。
+
+试着把原来的条件拆开，做两个连续判断。
+
+```text
+当前目标还有工作吗？
+    有 → 继续处理当前目标
+    无 → 现在才去看有没有下一项目标
+```
+
+这就是把“结束这一轮”和“结束整个运行”分开的第一步。
+
+## 1.2 为什么不用一个布尔值叫 done？
+
+先假定没有外部的强制结束要求。请为三种响应填写下一步。
+
+| 助手响应 | 刚刚发生了什么 | 下一步 |
+| --- | --- | --- |
+| 普通文本 | 用户得到版本号，另有追加任务 | 结束当前目标，看看下一项任务 |
+| 带调用的 `length` | 参数可能截断 | 生成错误结果，给模型机会重新决定 |
+| 带调用预览的 `aborted` | 请求被取消 | 结束当前 Run，不调度这份预览 |
+
+同样是模型响应结束，有时需要执行工具，有时需要反馈错误，有时必须停止。后面会让两份实现同时面对第二种输入，检查它们有没有意外读取文件。
 
 ---
 
@@ -816,7 +1382,7 @@ Agent 实例
 
 低层的 `agentLoop`、`agentLoopContinue` 返回可遍历的事件流，`runAgentLoop`、`runAgentLoopContinue` 接收事件处理函数并返回 Promise。带状态的 [Agent 包装层](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent.ts#L446-L473) 使用后者更新自身。继续已有对话时要留意输入是否已经在历史中，重复追加同一条用户消息会制造两份请求依据。
 
-## 两种消费方式的选择
+## 2.1 两种消费方式的选择
 
 开发者想看实时事件，可以使用低层返回的事件流，自己写 `for await` 循环。如果上层已经有一个维护状态的对象，可以让执行函数每产生一个事件就等待回调处理。后者让状态更新与后续执行保持明确的先后关系。
 
@@ -836,6 +1402,43 @@ flowchart TD
 
 图中“从已有历史继续”取的是不需额外注入新输入的普通分支。若最后一条已经是助手消息，`Agent.continue` 会先查看排队内容，具体分支参见第 05 讲。
 
+## 2.2 从两条启动路径观察同一个问题
+
+假设桌面应用重启后，恢复出一条系统记录 S 和用户尚未得到答复的问题 U。现在要把问题交给模型，应该用哪一个入口？
+
+| 数据准备 | 启动方式 | 第一份模型输入 | 由本次运行新增的用户消息 |
+| --- | --- | --- | --- |
+| 历史里只有 S，新问题在输入框 | `agentLoop([U], context, …)` | S U | 1 |
+| 已经将 S U 恢复到历史 | `agentLoopContinue(context, …)` | S U | 0 |
+| 恢复 S U 后又提交相同 U | `agentLoop([U], context, …)` | S U U | 1 |
+
+假设工具声明没有变化，也没有额外的请求转换。前两种情况下，模型看到的输入完全一样。但返回的新增消息数量不同。第三行是我们希望用测试抓住的错误。
+
+两种流入口最后都支持同一种读取方式。
+
+```typescript
+// 片段，需要先准备 context、config 和 streamFn
+const stream = agentLoopContinue(context, config, undefined, streamFn)
+for await (const event of stream) {
+    console.log(event.type)
+}
+const added = await stream.result()
+```
+
+第 04 讲的模型流返回一条 `AssistantMessage`，这里的运行流返回本次新增的 `AgentMessage[]`。如果数据库已经存了 U，应该只追加本次新增的记录。把当前上下文全量追加，用户一重启就会看到前面的消息重复。
+
+## 2.3 为什么实际实现还会有 run 开头的两个函数？
+
+低层事件流需要把事件交给异步迭代器。`Agent` 则希望在循环继续前更新状态、通知监听器。将发送事件的方式作为参数传进去，调度逻辑就能同时服务这两种消费方式。
+
+| 调用方 | 交付事件的方式 | 等待对象 |
+| --- | --- | --- |
+| `agentLoop` | 向流中 `push(event)` | 消费者可以遍历流或读取结果 |
+| `runAgentLoop` | `await emit(event)` | 执行过程等待事件接收函数 |
+| `Agent.prompt` | 把 `processEvents` 交给后者 | 包含状态更新和已订阅回调的处理时间 |
+
+因此在流外的 `for await` 里模拟一个慢界面，与第 05 讲故意暂停 `agent_end` 监听器的效果并不相同。前者生产者可能已经把后续事件排进缓冲区，后者运行函数正在等待那个回调返回。
+
 ---
 
 # 3. 为什么需要内外两层循环
@@ -852,6 +1455,37 @@ flowchart TD
 | 显式继续 | `finishTurn` 给出决定 | 已有后续请求可满足要求，否则单独补一次 |
 
 这张表针对正常响应。错误、取消和明确的结束决定有更早的退出分支。
+
+## 3.1 把三次请求放到两层循环里
+
+```text
+外层，第 1 次进入
+    内层，Turn 1    读取请求 read-1 → 工具结果 R
+    内层，Turn 2    根据 R 返回声明值
+    内层没有更多工作
+    外层取到“补清单”
+
+外层，第 2 次进入
+    内层，Turn 3    消费新用户消息，返回清单
+    内层没有更多工作
+    外层再检查，没有新的任务
+退出 Run
+```
+
+如果把第二项需求改为“报告只写一行”，它就有机会和 R 一起送入 Turn 2。两份历史可以相差一次请求。直到第 08 讲真正接入异步用户输入之前，我们先把这两种意图分别装进两个数组。
+
+## 3.2 一行 continue 有时只是在兑现已有的安排
+
+把应用的 `finishTurn` 想成一个很简单的复查规则。它在第一轮结束时给出一次 `continue`。这意味着至少还要有一次请求。若工具结果本来就需要一轮处理，第二轮可以同时满足复查要求。
+
+| 第一次决定 | 自然会发出的下一次请求 | 还要单独补一次吗 |
+| --- | --- | --- |
+| 请求读取 | 已经需要处理工具结果 | 不需要 |
+| 直接回答，用户要求修正 | 已排好修正输入 | 不需要 |
+| 直接回答，后面还有新任务 | 外层将取到 follow-up | 不需要 |
+| 直接回答，所有队列都空 | 没有 | 需要一次只使用当前上下文的请求 |
+
+图里画出的是调度机制。是否真的进行了有效复查，仍要看下一次请求得到的上下文与模型的实际行为。
 
 ---
 
@@ -878,16 +1512,27 @@ flowchart TD
 
 先把图的正常路径画在纸上。再用另一种颜色标出错误、取消和显式 `end`。图中的“继续”箭头都回到同一个准备入口，避免把每次模型请求误画成重新创建一个 Agent。
 
-## 哪些循环变量值得观察
+## 4.1 哪些循环变量值得观察
 
 - `lastCompletedTurn` 给下一轮准备逻辑提供上一轮的消息、工具结果和当前上下文。
 - `pendingMessages` 保存已经从队列中取出、准备进入输入的消息。队列仍可能留有其他条目。
 - `hasMoreToolCalls` 影响是否需要继续处理工具相关工作。它不是待处理调用的计数器。
 - `explicitContinuation` 表示仍有一项需要满足的显式继续要求。
 
+## 4.2 把控制流图翻译成四个问题
+
+1. **这次响应还允许我们执行动作吗？** 已经失败或取消时，先走硬退出。截断时只为未执行的调用建立错误结果。
+2. **本轮工作是否记录完整？** 保存助手决定和每个结果，再让结束钩子观察本轮信息。
+3. **内层还应继续吗？** 有普通工具结果待消费，或者已取到修正时，优先留在内层。
+4. **整次运行是否结束？** 检查后续任务、尚未满足的显式继续要求，最后才能发出结束事件。
+
+收尾策略若明确给出 `end`，第三、第四问中的队列轮询会被跳过。它决定的是接下来还做不做，已经执行的工具操作仍存在。
+
 ---
 
-# 5. 跟着一份实际数据走
+# 5. 动手实现一个双层 Agent Loop
+
+## 5.1 为一份具体输入准备两张记录表
 
 用户提出“查版本”。模型第一轮给出如下调用，省略了无关字段。
 
@@ -903,13 +1548,13 @@ flowchart TD
   "toolCallId":"read-1",
   "toolName":"read",
   "isError":false,
-  "content":[{"type":"text","text":"{\"dependencies\":{\"typescript\":\"5.8.3\"}}"}]
+  "content":[{"type":"text","text":"{\"dependencies\":{\"typescript\":\"^6.0.0\"}}"}]
 }
 ```
 
 你需要分别验证调用名、关联 ID 和内容。只验证 `toolName === "read"` 无法排除同一任务中读过的另一份文件。只验证 ID 又无法保证实际内容来自正确的路径。
 
-## 保存一次运行前后的快照
+## 5.2 保存一次运行前后的快照
 
 用 H 表示已有历史，U 表示用户问题，C 表示请求读文件的助手消息，R 表示 `toolResult`，A 表示最终回答。忽略工具变更通知和额外系统消息。初始输入为 U，任何阶段都没有新的排队输入。
 
@@ -926,6 +1571,151 @@ flowchart TD
 
 如果此前已有两条历史消息，最终上下文就有六条，其中本次新增四条。这个例子假设没有额外系统记录或历史替换。在真实任务中，新增数量还可能被系统工具声明和其他消息影响。用角色和 ID 检查关键相对顺序，比硬编码全量长度更稳妥。
 
+## 5.3 给自己的调度器划出边界
+
+我们需要一个能独立运行的循环，而工具和模型实现都能替换。先在纸上写出三个函数的职责。
+
+```text
+decide(当前上下文)          → 一条完整的助手消息
+execute(一项调用)           → 一段工具正文，失败时抛错
+finish(助手消息, 本轮结果)   → "end"、"continue" 或不干预
+```
+
+第 04 讲已经把一条模型流如何生成完结消息讲清楚了。为了看清调度，教学调度器直接接收完结消息。这里处理本讲用到的普通文字、工具请求、长度截断、错误和取消，不实现延迟结果、流式草稿、并行调度、工具批次提前终止和上下文替换。`execute` 要自己检查名称与参数。
+
+我们记录真实事件的一个子集，把消息角色与调用 ID 编进字符串。第 9 节会把 Pi 的事件投影成同一种格式，然后逐项比较。
+
+## 5.4 先想清楚哪一步在写历史
+
+```typescript
+function record(message: Message) {
+    context.push(message)
+    added.push(message)
+    events.push("message_end:" + message.role)
+}
+```
+
+这不是 Pi 源码。我们的 `record` 只接收完成的消息，统一负责两张表的追加。已经存在的历史只在初始化时进入 `context`。如果从历史继续，旧的用户问题不会再经过 `record`。
+
+## 5.5 写出可运行的调度器
+
+新建 `06-scheduler.mts`。
+
+```ts
+import type { AssistantMessage, Message, ToolCall, ToolResultMessage, UserMessage }
+  from "@earendil-works/pi-ai"
+
+type Options = {
+  history: Message[]
+  prompt?: UserMessage
+  decide: (input: readonly Message[]) => Promise<AssistantMessage>
+  execute: (call: ToolCall) => Promise<string>
+  steering?: UserMessage[]
+  followUps?: UserMessage[]
+  finish?: (message: AssistantMessage, results: ToolResultMessage[]) =>
+    "end" | "continue" | undefined
+  maxTurns?: number
+}
+
+export async function schedule(options: Options) {
+  const limit = options.maxTurns ?? 8
+  if (!Number.isSafeInteger(limit) || limit < 1) throw Error("无效轮次")
+  const context = [...options.history]
+  if (!options.prompt && !["user", "toolResult"].includes(context.at(-1)?.role ?? "")) {
+    throw Error("没有可续跑的输入")
+  }
+
+  const added: Message[] = []
+  const events: string[] = ["agent_start"]
+  function record(message: Message) {
+    context.push(message)
+    added.push(message)
+    events.push("message_end:" + message.role)
+  }
+  function end() {
+    events.push("agent_end")
+    return { context, added, events }
+  }
+
+  let turns = 0
+  let pending = options.steering?.shift()
+  let explicit = false
+  while (true) {
+    let again = true
+    while (again || pending) {
+      if (++turns > limit) throw Error("轮次超限")
+      events.push("turn_start")
+      if (turns === 1 && options.prompt) record(options.prompt)
+      if (pending) record(pending)
+      pending = undefined
+
+      const message = await options.decide([...context])
+      record(message)
+      const results: ToolResultMessage[] = []
+      if (message.stopReason === "error" || message.stopReason === "aborted") {
+        options.finish?.(message, results)
+        events.push("turn_end")
+        return end()
+      }
+
+      const calls = message.content.filter(c => c.type === "toolCall")
+      for (const call of calls) {
+        events.push("tool_execution_start:" + call.id)
+        let text: string
+        let isError = false
+        try {
+          if (message.stopReason === "length") throw Error("参数可能截断")
+          text = await options.execute(call)
+        } catch (error) {
+          isError = true
+          text = String(error)
+        }
+        const result: ToolResultMessage = {
+          role: "toolResult", toolCallId: call.id, toolName: call.name,
+          content: [{ type: "text", text }], isError, timestamp: Date.now()
+        }
+        events.push("tool_execution_end:" + call.id)
+        results.push(result)
+        record(result)
+      }
+
+      const decision = options.finish?.(message, results)
+      events.push("turn_end")
+      if (decision === "end") return end()
+      pending = options.steering?.shift()
+      again = results.length > 0
+      explicit = decision === "continue" && !again && !pending
+    }
+
+    pending = options.followUps?.shift()
+    if (pending) {
+      explicit = false
+      continue
+    }
+    if (!explicit) return end()
+    explicit = false
+  }
+}
+```
+
+这是一个可导入的模块，直接执行只会定义函数。第 9 节给它传入模型、执行器和事件预期。
+
+### 位置一：外层为什么把 again 初始化为 true？
+
+第一次没有工具结果，但必须先请求一次模型。外层选中了 follow-up，或还需要履行显式继续时，也必须至少请求一次。把初值写成 `false`，第一次又没拿到修正消息时，内层会被整段跳过。
+
+### 位置二：两次 shift 分别在哪里？
+
+开头取一次已排队的修正，普通轮末再取修正。只有内层停下才会执行 `options.followUps?.shift()`。`shift` 会消费外部传入的数组。为了观察队列是否真的被取走，测试会保留数组引用。每个独立用例应按需准备新数组。
+
+### 位置三：为什么截断也要产生一个结果？
+
+执行器收到的路径可能正好是合法字符串。若助手原本还想补充参数，依靠这个残缺请求执行存在风险。这里让它进入错误路径，并保留 `toolCallId`。下一次模型仍能看到这次失败，测试也能检查 `execute` 是否一次都没有进入。
+
+### 位置四：异常和预算如何区分？
+
+`decide` 返回错误或取消助手消息时，调度器保存它、调用收尾函数、发出两项结束事件。教学程序额外设置了 `maxTurns`，用来发现模型反复请求同一操作的情况。超限是测试代码主动抛出的异常，调用方不会拿到普通返回值。真实 Pi 主循环没有这里默认的八轮限制。
+
 ---
 
 # 6. 从第一次调用到最终回答的全过程
@@ -940,10 +1730,10 @@ sequenceDiagram
     L->>M: H U
     M-->>L: C 读取请求 read-1
     L->>T: read-1 与参数
-    T-->>L: R 含 5.8.3
+    T-->>L: R 含 ^6.0.0
     L->>L: 记录结果，完成第一轮
     L->>M: H U C R
-    M-->>L: A 回答 5.8.3
+    M-->>L: A 回答 ^6.0.0
     L->>L: 无其他任务，完成第二轮
     L-->>U: 本次新增 U C R A
 ```
@@ -1014,6 +1804,23 @@ agent_end
 | 用户得到正确回答 | 最终助手消息内容和停止原因 |
 
 如果用户说“助手每次都重新读取同一文件”，先查前一轮结果是否到达下一次请求。若没有到达，调查结果回填和消息转换。若已经到达，再检查工具是否只返回了截断提示或错误文本。
+
+## 7.1 从同一个模型输入反推两种事件轨迹
+
+换一个初始条件。工具声明已经在系统消息里，第一条输入可能来自新提交，也可能来自恢复出来的历史。
+
+```text
+新启动    agent_start → turn_start → message_end:user → message_end:assistant
+历史续跑  agent_start → turn_start →                    message_end:assistant
+```
+
+这里忽略了起始与增量消息事件。模型第一次接到的输入都是 `[system, user]`，但只有新启动一行会在此次运行的新增事件中再出现 `user`。要验证恢复路径，单独检查两次模型输入不够，还要检查本次新增消息。
+
+## 7.2 给两个实现规定同一种观察方式
+
+实验将比较 `agent_start`、`turn_start`、`message_end`、工具开始与结束、`turn_end`、`agent_end`。两边都记录角色和调用 ID。真实内核还会发出 `message_start` 和若干 `message_update`，教学版不模拟这两类事件。
+
+如果一次测试只比对两份日志彼此相等，两个实现碰巧犯同样的错误还能通过。因此还要单独检查输入长度、目标路径、读取次数和最终内容。特别是把正常响应改成 `length`：事件种类可以完全相同，函数入口次数却必须从一变成零。
 
 ---
 
@@ -1231,6 +2038,33 @@ if (explicitContinuation) {
 
 ---
 
+## 8.6 阅读点六：从历史继续时，哪几行没有再次执行？
+
+前五个位置从新输入出发。现在回到 [agentLoopContinue](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L80-L109)。入口先检查空数组和助手尾项，再交给下面这个回调版本的实现。
+
+[agent-loop.ts · 137-160 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L137-L160)
+
+```typescript
+const newMessages: AgentMessage[] = [];
+const currentContext: AgentContext = { ...context };
+
+await emit({ type: "agent_start" });
+await emit({ type: "turn_start" });
+
+await runLoop(currentContext, newMessages, config, signal, emit, streamFn ?? getDefaultStreamFn());
+return newMessages;
+```
+
+代入 `context.messages = [S, U]`。当前上下文已经有用户问题，而 `newMessages` 从空数组开始。因此第一条完成消息通常是助手的决定 C。上面的 `runAgentLoop` 还会遍历 `initialMessages` 并发出新输入事件，这里没有相应的循环。
+
+### 观察重点
+
+新启动路径会构造新的消息数组，续跑代码里的 `{ ...context }` 只复制上层对象，`messages` 数组仍然可能和调用者共享。低层调用方若需要保留“恢复前的历史”，应在进入之前复制数组。第 9 节会为每次比较分别传入副本。
+
+为什么不在这里替调用方判断所有自定义角色是否可以续跑？读 [入口注释](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L72-L79)。最终能发出的消息还要经过 `convertToLlm`。原始尾项通过检查，不代表目标服务一定能接受转换后的请求。
+
+---
+
 ## 一个必须单独验证的顺序
 
 把 `finishTurn` 临时想成一名统计员。如果统计员读取上下文时工具结果还没有写入，它就无法判断本轮完成了哪些动作。官方测试把最后几个事件与回调依次记录，再断言工具结果消息先完成，随后执行 `finishTurn`，最后触发 `turn_end`。这也解释了为什么从 `turn_end` 回调修改刚刚那次决定可能为时已晚。
@@ -1239,105 +2073,248 @@ if (explicitContinuation) {
 
 # 9. 动手实验
 
-## 实验一：让答案依赖真实进入模型的输入
+## 实验一：让自己的循环与 Pi 逐项对账
 
-**难度** ★★☆☆☆　**预计时间** 20 分钟　**前置条件** 依照阶段开头配置本地实验目录，无需 API Key。
+**难度** ★★★★☆　**预计时间** 25 分钟　**前置条件** 已保存第 5 节的 `06-scheduler.mts`。
 
-新建 `06-loop.mts`。内存工具只允许一个路径。第二个模拟响应从实际输入中解析版本，故意不把正确答案写死在助手回复里。
+### 步骤一：先给两个实现准备同样的考题
+
+先查声明值，再补一份清单。我们要覆盖四种组合。每种组合都让自己的调度器和真实 Pi 各运行一次。
+
+| 起点 | 第一条响应 | 实际读取次数 | 第一次回答 | 最终新增数量 |
+| --- | --- | ---: | --- | ---: |
+| 新提问 | 正常调用 | 1 | ^6.0.0 | 6 |
+| 新提问 | 截断调用 | 0 | 无法确认 | 6 |
+| 已恢复问题 | 正常调用 | 1 | ^6.0.0 | 5 |
+| 已恢复问题 | 截断调用 | 0 | 无法确认 | 5 |
+
+先不要看实现，想一想，相较于没有“补清单”的单任务，第一行多出了哪两条消息？这里的“补清单”是已排队的后续需求，会新增一次用户输入和一条助手回答。系统声明 S 从最初就存在，两条路径都不把它计入新增。
+
+### 步骤二：用同一个 decide 处理两份输入
+
+新建 `06-compare.mts`。
 
 ```ts
 import assert from "node:assert/strict"
-import { Agent } from "@earendil-works/pi-agent-core"
+import {
+  agentLoop, agentLoopContinue, type AgentLoopConfig, type AgentEvent,
+  type AgentTool, type StreamFn
+} from "@earendil-works/pi-agent-core"
 import { obj, str } from "@earendil-works/pi-schema"
 import {
-  createModels, fauxProvider, fauxAssistantMessage, fauxToolCall
+  createModels, createInitialSystemMessage, toToolDeclaration, fauxProvider,
+  fauxAssistantMessage, fauxToolCall, type Message, type UserMessage
 } from "@earendil-works/pi-ai"
+import { schedule } from "./06-scheduler.mts"
 
-const f = fauxProvider()
-const models = createModels()
-models.setProvider(f.provider)
-f.setResponses([
-  fauxAssistantMessage(fauxToolCall("read", { path: "package.json" },
-    { id: "read-1" }), { stopReason: "toolUse" }),
-  ctx => {
-    const r = ctx.messages.find(m => m.role === "toolResult")
-    assert.ok(r?.role === "toolResult" && !r.isError)
-    assert.equal(r.toolCallId, "read-1")
-    const text = r.content[0]
-    assert.ok(text?.type === "text")
-    return fauxAssistantMessage(JSON.parse(text.text).dependencies.typescript)
+const user = (content: string): UserMessage => ({ role: "user", content, timestamp: 1 })
+const question = user("TypeScript 声明版本？")
+const schema = obj({ path: str() })
+
+function trace(e: AgentEvent) {
+  if (e.type === "message_end") return e.type + ":" + e.message.role
+  if (e.type === "tool_execution_start" || e.type === "tool_execution_end") {
+    return e.type + ":" + e.toolCallId
   }
-])
+  if (e.type === "message_update" || e.type === "message_start") return
+  return e.type
+}
 
-let reads = 0
-const agent = new Agent({
-  initialState: {
-    model: f.getModel(),
-    tools: [{
-      name: "read", label: "读取样本", description: "查询项目清单",
-      parameters: obj({ path: str() }),
-      async execute(id, args) {
-        assert.equal(args.path, "package.json")
-        reads++
-        const text = JSON.stringify({ dependencies: { typescript: "5.8.3" } })
-        return { content: [{ type: "text", text }], details: { id } }
+async function compare(truncated: boolean, resume: boolean) {
+  const reads: string[] = []
+  const snapshots: string[][] = []
+  const read = async (path: string) => {
+    if (path !== "package.json") throw Error("未知文件")
+    reads.push(path)
+    return '{"dependencies":{"typescript":"^6.0.0"}}'
+  }
+  const tool: AgentTool<typeof schema> = {
+    name: "read", label: "读取", description: "读取清单", parameters: schema,
+    async execute(id, args) {
+      return { content: [{ type: "text", text: await read(args.path) }], details: { id } }
+    }
+  }
+  const system = createInitialSystemMessage(undefined, [toToolDeclaration(tool)])!
+  const history: Message[] = resume ? [system, question] : [system]
+  const first = () => fauxAssistantMessage(
+    fauxToolCall("read", { path: "package.json" }, { id: "read-1" }),
+    { stopReason: truncated ? "length" : "toolUse" }
+  )
+  function decide(messages: readonly Message[]) {
+    snapshots.push(messages.map(m => m.role))
+    const last = messages.at(-1)
+    if (last?.role === "user" && last.content === "补清单") {
+      return fauxAssistantMessage("清单完成")
+    }
+    if (last?.role === "user") return first()
+    assert.ok(last?.role === "toolResult" && last.toolCallId === "read-1")
+    assert.equal(last.isError, truncated)
+    const block = last.content[0]
+    assert.ok(block?.type === "text")
+    return fauxAssistantMessage(last.isError
+      ? "无法确认" : JSON.parse(block.text).dependencies.typescript)
+  }
+
+  const local = await schedule({
+    history, prompt: resume ? undefined : question,
+    decide: async input => decide(input),
+    execute: async call => {
+      if (call.name !== "read" || typeof call.arguments.path !== "string") {
+        throw Error("调用不合法")
       }
-    }]
-  },
-  streamFn: (m, c, o) => models.streamSimple(m, c, o)
-})
-const turns: number[] = []
-agent.subscribe(e => {
-  if (e.type === "turn_end") turns.push(e.toolResults.length)
-})
-await agent.prompt("读取 package.json，报告 TypeScript 声明值")
-const last = agent.state.messages.at(-1)
-assert.ok(last?.role === "assistant" && last.stopReason === "stop")
-assert.deepEqual(last.content, [{ type: "text", text: "5.8.3" }])
-assert.equal(reads, 1)
-assert.equal(f.state.callCount, 2)
-assert.deepEqual(turns, [1, 0])
-console.log("每轮工具结果数", turns)
+      return read(call.arguments.path)
+    },
+    followUps: [user("补清单")]
+  })
+  assert.equal(reads.length, truncated ? 0 : 1)
+  assert.equal(local.context.length, 7)
+  assert.equal(local.added.length, resume ? 5 : 6)
+  reads.length = 0
+
+  const models = createModels()
+  const f = fauxProvider()
+  models.setProvider(f.provider)
+  f.setResponses([0, 1, 2].map(() => ctx => decide(ctx.messages)))
+  const later = [user("补清单")]
+  const config: AgentLoopConfig = {
+    model: f.getModel(),
+    convertToLlm: items => items.filter((m): m is Message =>
+      ["system", "user", "assistant", "toolResult"].includes(m.role)),
+    getFollowUpMessages: async () => later.splice(0, 1)
+  }
+  const streamFn: StreamFn = (m, c, o) => models.streamSimple(m, c, o)
+  const ctx = { messages: [...history], tools: [tool] }
+  const stream = resume
+    ? agentLoopContinue(ctx, config, undefined, streamFn)
+    : agentLoop([question], ctx, config, undefined, streamFn)
+
+  const actual: string[] = []
+  for await (const e of stream) {
+    const label = trace(e)
+    if (label) actual.push(label)
+  }
+  const added = await stream.result()
+  assert.deepEqual(actual, local.events)
+  assert.deepEqual(added.map(m => m.role), local.added.map(m => m.role))
+  assert.equal(reads.length, truncated ? 0 : 1)
+  assert.equal(f.state.callCount, 3)
+  assert.equal(snapshots.length, 6)
+  assert.deepEqual(snapshots.slice(0, 3), snapshots.slice(3))
+  assert.deepEqual(snapshots[1], ["system", "user", "assistant", "toolResult"])
+  for (const messages of [added, local.added]) {
+    const reply = messages.at(-3)
+    assert.ok(reply?.role === "assistant" && reply.stopReason === "stop")
+    const block = reply.content[0]
+    assert.ok(block?.type === "text")
+    assert.equal(block.text, truncated ? "无法确认" : "^6.0.0")
+    const final = messages.at(-1)
+    assert.ok(final?.role === "assistant" && final.stopReason === "stop")
+    assert.deepEqual(final.content[0], { type: "text", text: "清单完成" })
+  }
+  if (!resume && !truncated) console.log(actual.join(" → "))
+  console.log({ truncated, resume, added: added.length, reads: reads.length })
+}
+
+for (const resume of [false, true]) {
+  await compare(false, resume)
+  await compare(true, resume)
+}
 ```
 
-运行 `node 06-loop.mts`。看到 `[1, 0]` 时先不要翻页。分别指出哪条断言证明了函数运行、调用 ID 匹配、模型有机会读取结果和最终输出正确。检查 `stopReason` 很重要，模拟回调中的异常可能被模型层转成错误消息。
+### 步骤三：手工核对新增消息和输入快照
 
-## 沿着 read-1 给实验一作批注
+运行 `node 06-compare.mts`。第一条长日志按轮次换行后如下。
 
-第一条 `fauxAssistantMessage` 提供指令，`fauxToolCall` 的第三个参数固定调用 ID。这样批改答案时无需猜测随机 ID。若你用第二条静态回答直接返回 `5.8.3`，所有这些工作都可能被一段预先写好的文字蒙混过去。
+```text
+agent_start
+  turn_start → message_end:user → message_end:assistant
+             → tool_execution_start:read-1 → tool_execution_end:read-1
+             → message_end:toolResult → turn_end
+  turn_start → message_end:assistant → turn_end
+  turn_start → message_end:user → message_end:assistant → turn_end
+agent_end
+```
 
-第二条响应选用回调形式。从 `ctx.messages` 里寻找 `toolResult`，依次检查角色、错误标记、关联 ID 和数据类型，再执行 `JSON.parse`。练习只有一次调用，所以只查找第一个结果就够了。若有旧的 `read` 结果，应该同时检查 `toolCallId`，避免把昨天读到的数据当作今天的结果。
+四条计数结果应与步骤一的表格一致。接着在 `assert.equal(snapshots.length, 6)` 前打印数组。每次比较先运行自己的实现，再运行真实 Pi，各产生三份快照。
 
-工具的 `parameters` 只验证路径是字符串。函数里的 `assert.equal(args.path, "package.json")` 进一步约束了允许访问的样本。前者校验数据形状，后者执行本实验的访问规则。
+```text
+请求一    system user
+请求二    system user assistant toolResult
+请求三    system user assistant toolResult assistant user
+```
 
-最后看 `turns`。它在 `turn_end` 更新，每个数字表示该轮完成的工具结果数。若将两个读取调用放在同一条助手消息中，两轮可能记作 `[2, 0]`，这不会自动变成三轮。
+看代码里的 `messages.at(-3)`。最后两项是后续问题和清单回复，倒数第三项才是首次任务的回答。若总是检查数组最后一个元素，即使文件版本错了，只要最后输出“清单完成”，测试也无法揭示错误。
 
-## 实验一的三个破坏步骤
+### 步骤四：每次制造一个错误
 
-每次恢复到基线，再改变一个条件。先检查失败的断言对应哪一层。
-
-| 修改 | 先预测 |
+| 修改 | 哪个检查能抓住问题 |
 | --- | --- |
-| 将内存文件中的声明值改成 `5.9.0`，保持最后的断言不变 | 哪个条件先失败？ |
-| 仅把首个 `stopReason` 改成 `length` | `reads` 和首轮错误结果如何变化？ |
-| 加入 `finishTurn: async () => ({ action: "end" as const })` 作为 Agent 构造参数 | 是否还有第二次请求？最后一条消息是什么角色？ |
+| 在自写循环的 `record` 中只写 `added`，漏写 `context` | 模型第一次没有收到原始问题，决策函数无法按预期处理尾项 |
+| 将 `if (message.stopReason === "length")` 那一行删除 | 截断时实际执行了 read，或决策函数发现结果缺少错误标记 |
+| 在续跑分支额外传入同一个用户问题 | 输入或新增数量比预期多一项 |
+| 仅在一份实现里把 `turn_end` 放到结果事件之前 | 逐项事件比较失败，最终文本即使一样也不能通过 |
 
-<details>
-<summary>参考答案</summary>
+本例在共同的 `decide` 里检查工具结果的角色、调用 ID、错误标志和版本来源。对模拟服务而言，回调里的断言失败可能被服务封装为错误终态。所以最后还要在外部检查调用总数和响应内容。
 
-第一种改动会让最终内容断言失败，因为第二次响应读的确实是新版本值。第二种改动会让 `reads` 保持 0，首轮结果带有错误标记，后续脚本要求成功输入，因而最后的正常停止断言不能通过。第三种改动会在首轮结果处理后结束，最后一条是 `toolResult`，只消耗了一份脚本。可以把计数和消息角色打印在最终断言前验证。
+### 步骤五：让内外层处理不同的继续条件
 
-再对照 [官方继续策略测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/test/agent-loop.test.ts#L1340-L1470)，看显式继续与工具结果如何共用下一次请求。验收要求能在自己的时序图上标出上面三个实验分别在哪一步偏离基线。
+再写一个短测试。第一次收到文字回答时，用户要求“只写一行”。同时已有后续任务“补清单”。我们让前三轮收尾都要求继续。请先猜第四次请求的末项是用户消息还是助手消息。
 
-</details>
+新建 `06-edges.mts`。
+
+```ts
+import assert from "node:assert/strict"
+import { fauxAssistantMessage, type UserMessage } from "@earendil-works/pi-ai"
+import { schedule } from "./06-scheduler.mts"
+
+const user = (content: string): UserMessage => ({ role: "user", content, timestamp: 1 })
+const queue: UserMessage[] = []
+const tails: string[] = []
+const options: Parameters<typeof schedule>[0] = {
+  history: [], prompt: user("初稿"), steering: queue, followUps: [user("补清单")],
+  async decide(input) {
+    const last = input.at(-1)
+    tails.push(last?.role === "user" ? String(last.content) : "沿用上下文")
+    if (tails.length === 1) queue.push(user("只写一行"))
+    return fauxAssistantMessage("完成")
+  },
+  execute: async () => { throw Error("不应执行工具") },
+  finish: () => tails.length <= 3 ? "continue" : undefined
+}
+const result = await schedule(options)
+assert.deepEqual(tails, ["初稿", "只写一行", "补清单", "沿用上下文"])
+assert.equal(result.events.filter(e => e === "turn_end").length, 4)
+console.log(tails)
+
+for (const reason of ["error", "aborted"] as const) {
+  let finishes = 0
+  const pending = [user("不应消费")]
+  const r = await schedule({
+    ...options, followUps: pending,
+    decide: async () => fauxAssistantMessage("", { stopReason: reason }),
+    finish: () => { finishes++; return "continue" }
+  })
+  assert.equal(finishes, 1)
+  assert.equal(pending.length, 1)
+  assert.deepEqual(r.events.slice(-2), ["turn_end", "agent_end"])
+}
+await assert.rejects(schedule({
+  ...options, maxTurns: 2, finish: () => "continue"
+}), /轮次超限/)
+console.log("错误、取消和预算检查通过")
+```
+
+运行 `node 06-edges.mts`，首行的四个值依次是“初稿”“只写一行”“补清单”“沿用上下文”。它们分别来自启动输入、内层修正、外层取出的新任务、没有其他工作时被显式要求的那次请求。
+
+最后两个错误用例让 `finish` 故意给出 `continue`。若错误仍被当成可继续状态，后续任务会被提前取出。`pending.length` 为一，证明这一条并未被消费。
 
 ## 实验二：让“复查一次”和自然请求合并
 
-**难度** ★★★☆☆　**预计时间** 20 分钟　**前置条件** 依照阶段开头配置本地实验目录，无需 API Key。
+**难度** ★★★☆☆　**预计时间** 15 分钟　**前置条件** 依照阶段开头配置本地实验目录，无需 API Key。
 
 用户希望每次首次回答后至少还有一次检查。如果第一轮已要求读取文件，自然产生的第二次请求可以完成检查。如果第一轮直接给出文字，就需要策略额外请求一次。用同一个 `finishTurn` 分别运行这两条路径。
 
-新建 `06-continue.mts`，用 `node 06-continue.mts` 运行。
+新建 `06-continue.mts`。
 
 ```ts
 import assert from "node:assert/strict"
@@ -1391,9 +2368,11 @@ await inspect(false)
 await inspect(true)
 ```
 
+运行 `node 06-continue.mts`，把 `counts` 和 `tails` 并排放好。
+
 第一条路径的第二次请求末尾是一条助手消息。循环没有人为添加一条“继续”的用户消息。第二条路径自然地以 `toolResult` 结尾。两组请求次数都为 2。这里用“复查完成”的预设回答检验控制流，不代表模型具备判断第一份结论质量的能力。
 
-**为什么不调用外层 `agent.continue()`？** 这条路径在当前 Run 中执行，由内层循环处理已有上下文。第 05 讲的 `agent.continue()` 是从空闲的 Agent 启动另一段执行，它有额外的历史尾项检查。相似的名字指向了不同的入口。
+**为什么不调用外层 `agent.continue()`？** 这条路径仍在同一个 Run 内。没有工具等自然续转条件时，由外层循环安排重新进入内层循环，沿用已有上下文。第 05 讲的 `agent.continue()` 是从空闲的 Agent 启动另一段执行，它有额外的历史尾项检查。相似的名字指向了不同的入口。
 
 **反例**　将 `counts.length === 1` 改为 `counts.length < 3` 并增加第三条文本响应脚本。先把打印移到所有断言之前。把请求数预期改成 3，结果数预期改成有工具时 [1, 0, 0]、无工具时 [0, 0, 0]，两个预期尾项数组最后都添加一项 `assistant`。观察第三次请求的末尾消息。如果无条件在每轮结束时要求继续，真实服务可能持续消耗配额。应给继续策略设置可说明的预算和停止条件。
 
@@ -1514,42 +2493,67 @@ runAgentLoop
 
 # 14. 本讲总结
 
-一条用户任务可以经过多次模型调用。决定下一次调用是否必要，需要同时检查工具结果、队列和显式策略。内核维护的当前上下文用来支持接下来的决策，本次新增列表用来报告这一段运行的产物。确认一条工具调用时，至少核对实际执行、历史配对与模型输入三份证据。
+上一讲看到两次 `turn_start`，现在我们已经能找到它们各自发生的位置，还能自己写出产生这份日志的循环。
 
-回到开头的评审。对这次“用户输入相同就去重”的提案，应要求补充包含一次工具调用的回归实验。只要去重后第二份输入无法获得 `read-1`，这项改动就破坏了任务本身。
+**第一，新启动和历史续跑共用调度逻辑。** 问题已经保存在历史里时，续跑不用再生成一条用户输入。
 
-还要区分三种同名或近似的“继续”。工具结果引发的是自然的下一轮。`finishTurn` 的 `continue` 在当前 Run 中表达一次追加请求。外部 `agent.continue()` 则从空闲状态启动另一段运行。三者的入口和前提不同。
+**第二，内层处理当前工作，外层挑选后续任务。** 读取结果和调整消息通常先进入接下来的请求，追加任务要等当前目标本可停止。
+
+**第三，两张消息表用途不同。** 当前上下文供模型决策，新增列表交还本次运行的产物。
+
+**第四，继续请求有不同来源。** 一次自然产生的下一轮可以满足显式复查要求。错误和取消响应则在收尾后退出。
+
+**第五，检查一次运行需要同时看事件和数据。** 正常读取与截断可以产生相同的关键事件顺序。函数计数、输入快照和答案才能解释发生了什么。
 
 ---
 
 # 15. 下一讲预告
 
-现在用户同时要求版本号和编译目标。模型一次发出两项读取请求。若第二个读取更快，结果应该先显示，还是先写历史？第 07 讲会用一把可控的异步锁确定完成顺序，再对照历史顺序。
+## 第 07 讲：工具系统与并发执行
 
-[继续学习第 07 讲](#lesson-07)
+现在用户希望查项目目录、读取清单，再从源码中搜索一段文字。如果三个路径事先都已知，能否把这三件事放进同一轮？
+
+| 学习内容 | 要解决的问题 |
+| --- | --- |
+| 工具注册和参数约束 | 模型能发现哪些操作，哪些输入允许执行？ |
+| 串行与并行 | 哪些操作应该等待前一项？ |
+| 工具进度和异常 | 怎样显示扫描进度，怎样把拒绝和失败反馈给模型？ |
+| 完成顺序和消息顺序 | 搜索先返回时，如何保证读取结果没有配错？ |
+
+下一讲将实现目录查询、文件读取和文本搜索三个工具，用可控的并发顺序核对每次调用的进度、正文和历史位置。
+
+[上一讲 · 第 05 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/03-runtime.md#lesson-05) · [课程总览](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/README.md) · [下一讲 · 第 07 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/03-runtime.md#lesson-07)
 
 ---
 
 <a id="lesson-07"></a>
 
-# 第 07 讲：工具的注册、验证与并发
+# 第 07 讲：工具系统与并发执行
 
 > **课程名称**：《Pi Agent 框架深度解析：从极简内核到可扩展 Agent》  
 > **课程阶段**：第三阶段 · 让模型、工具和用户输入协同工作  
 > **源码版本**：[Pi v1.12.0](https://github.com/earendil-works/pi/tree/v1.12.0)  
 > **预计学习时间**：120 分钟  
 > **难度等级**：★★★★☆
+
 ---
 
 ## 0. 本讲导读
 
-一份依赖检查报告没有输出版本号，只显示了两次“读取完成”。排查时你在界面看到两张相同的卡片，日志里有两个 `read` 的结束事件，模型入口却只有一份配置文件。究竟是读错了、显示错了，还是两项结果互相覆盖了？
+读完第 06 讲的双层循环，试着把那段 `await read(...)` 扩展成一个小项目助手。
 
-本讲把同名工具调用拆到最小。我们只注册一个 `read`，让模型一次提出两项请求。先让第二个读取更快，再将它改成缺少路径的非法请求。你将看到，同样的结束事件顺序可以对应完全不同的实际执行情况。
+> 帮我检查 package.json 的 TypeScript 声明，再列一下根目录，看看 index.ts 有没有直接导入 typescript。
+
+三个路径事先都知道。把三个操作顺着写下来并不难。第一个文件可能需要较久，后面两项一定要等它读完吗？
+
+假设你打开调试器，先看到了 `index.ts` 的命中行，第二个到的是目录，最后才看到清单。用户却问，为什么第一张标着“项目清单”的卡片里是一行导入代码？另一份日志显示，已经有三次“执行结束”，真正访问过磁盘的工具却只有两个。
+
+本讲分两步重现这些现象。先让两个同名的 `read` 争用一个显示位置，排除名称和次序带来的干扰。再把项目放进临时目录，给同一个 Agent 动态增加 `list` 和 `search`。我们将从模型入口、工具内部、事件回调和历史中各取一份证据，检查是哪一步把工作分配错了。
 
 ### 0.1 学习目标
 
 - [ ] 区分工具声明、工具实现、模型调用、执行结果和结果消息。
+- [ ] 实现文件读取、目录查询、文本搜索，并验证模型入口能发现新工具。
 - [ ] 设计参数约束并找出不属于 Schema 的检查。
 - [ ] 从实际参数判断前置、执行与后置阶段发生了什么。
 - [ ] 预测并发批次的准备顺序、结束顺序和结果消息顺序。
@@ -1561,12 +2565,14 @@ runAgentLoop
 | 120 分钟 | 学习任务 | 可检查的产物 |
 | --- | --- | --- |
 | 15 分钟 | 两个文件和同名工具 | 调用 ID 配对表 |
-| 20 分钟 | 注册、参数、策略 | 四组输入的检查结果 |
+| 20 分钟 | 参数、三个工具和策略 | 受控的临时项目 |
 | 20 分钟 | 调度和生命周期 | 三列事件记录 |
-| 25 分钟 | 沿五个位置读源码 | 从工具声明到工具消息的调用路径 |
-| 40 分钟 | 并发与权限实验、复盘 | 两个可重复运行的测试 |
+| 25 分钟 | 对照两种调度路径读源码 | 从工具声明到工具消息的调用路径 |
+| 40 分钟 | 运行两组实验、复盘 | 对照三种调度与四条故障路径 |
 
 ---
+
+延续第 05 讲的 Node 和 Pi v1.12.0 实验目录。先在第 3 节写好 `07-tools.mts`，第 9 节把 `07-project.mts` 放在它旁边。另两个短脚本可以单独运行。实验只操作新创建的临时样本，不使用真实项目或模型密钥。
 
 # 1. 读取两个文件，只需要一个工具
 
@@ -1579,7 +2585,7 @@ runAgentLoop
 | 模型 | `name`、`description`、`parameters` | 工具名、用途与必填参数 `path` |
 | 本地运行时 | `execute`、`executionMode`、`prepareArguments` | 具体函数、调度方式和兼容参数转换 |
 
-把实现对象加入 `initialState.tools` 即可注册。运行期间可以重新给 `agent.state.tools` 赋值。[declareToolChanges](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L342-L388) 比较当前工具集与历史中声明的工具，必要时生成系统消息通知模型。调试时，将“当前工具列表”和“本次请求中模型能看到的声明”分别取证。历史里出现过某个工具，不保证后续每一轮它都还在。
+运行时可以直接执行对象上的函数。模型需要知道的是“何时该用这个工具，参数怎么填”。协议适配层负责把声明变成对应服务支持的格式。第 03 讲已经看到，同一个调用可能在两家协议里有不同的外形。这里从 Pi 统一的 `toolCall` 内容块开始。
 
 ## 1.1 从一个会丢数据的实现开始
 
@@ -1588,17 +2594,32 @@ runAgentLoop
 ```typescript
 const cards = new Map<string, string>()
 cards.set("read", "B 完成，目标 ES2022")
-cards.set("read", "A 完成，版本 5.8.3")
+cards.set("read", "A 完成，版本 ^6.0.0")
 ```
 
 最后只有一张卡片。反过来，如果前端是按“谁先结束”填第一个空格，B 的编译目标就会显示在 A 的版本一栏。换成两项并排的数据，并且不再依靠完成顺序，问题才变得容易检查。
 
 | 调用 ID | 工具 | 输入路径 | 文件里需要的字段 | 期望值 |
 | --- | --- | --- | --- | --- |
-| A | read | package.json | dependencies.typescript | 5.8.3 |
+| A | read | package.json | dependencies.typescript | ^6.0.0 |
 | B | read | tsconfig.json | compilerOptions.target | ES2022 |
 
 在本次助手消息内用 ID 定位。若要收集多次运行的事件，再加上会话与运行标识，避免不同测试或上游服务重用 ID 时把记录混在一起。
+
+## 1.2 两种看起来正确的修补办法
+
+第一种修补是按开始顺序分配两张卡片，却把第一个返回的数据填入第一张。现在会有两张卡片，可一旦 B 先完成，两个值就颠倒了。第二种修补是强制串行。这会掩盖错位问题，仍然不能修好以工具名为键的覆盖。
+
+下面的伪代码把显示位置与身份分开。开始时先创建卡片。更新和结束都回到原来的位置。真实应用还要处理重复事件与找不到 ID 的情况。
+
+```typescript
+// 仅展示 UI 的关联逻辑
+onStart(id, label) { cardsById.set(id, createCard(label)) }
+onProgress(id, text) { cardsById.get(id).showProgress(text) }
+onEnd(id, result) { cardsById.get(id).finish(result) }
+```
+
+**先推演。** B 先结束，A 随后失败。你应该调换两张卡片吗？不用。B 留在编译目标的位置展示 `ES2022`，A 在版本位置展示失败。第 9 节会把界面卡片换成断言，校验每次更新确实回到了自己的调用上。
 
 ---
 
@@ -1633,6 +2654,37 @@ cards.set("read", "A 完成，版本 5.8.3")
 
 第一段没有 ID。它描述接下来可选择的能力，一个声明可以被使用零次或多次。第二段是同一条助手消息的两个内容块，每一块都带自己的 ID。若把工具声明存在“本次请求列表”中统计调用量，就会在模型根本没有选用工具时也多算一次。
 
+## 2.2 注册工具和发现工具发生在同一个时刻吗？
+
+应用启动时只提供 `read`。用户打开项目后，应用允许列目录和文本搜索。项目检查结束，关闭文本搜索。先想想，哪一份数据会变三次？
+
+```typescript
+// 只说明赋值的时机，完整代码在第 9 节
+const agent = new Agent({ initialState: { tools: [read], model }, streamFn })
+await agent.prompt("准备检查")
+agent.state.tools = [read, list, search]
+await agent.prompt("读取清单，列根目录，在 index.ts 搜 typescript")
+agent.state.tools = [read, list]
+await agent.prompt("结束检查")
+```
+
+应用决定对象集合，内核负责把声明变化表达在消息中。Provider 可以根据系统消息恢复当前有效的声明。这里的“动态发现”指模型请求能反映应用调整过的能力。查找扩展、从目录加载代码属于宿主的职责。
+
+| 运行与请求 | 本地对象 | 相比之前的声明变化 | 用 `getCurrentTools` 重放消息所得名称 |
+| --- | --- | --- | --- |
+| 准备，第 1 次请求 | 读取 | 首个系统消息声明 read | read |
+| 检查，第 2 次请求 | 读取、目录、查找 | 增加 list、search | read、list、search |
+| 同一检查，第 3 次请求 | 同上 | 无 | read、list、search |
+| 结束，第 4 次请求 | 读取、目录 | 移除 search | read、list |
+
+第三次请求是第 06 讲里由工具结果自然引出的下一轮。它继承已有声明，不必按调用次数重复注册。如果只检查最近一条消息，此时只能找到工具结果，可能错判为没有工具。如果把历史所有 `toolsAdded` 做并集，到第四次又会错以为 `search` 仍可使用。
+
+## 2.3 工具运行期间更换列表会怎样？
+
+第 05 讲区分了对象状态和运行上下文。调用前，内核用 [createContextSnapshot](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent.ts#L474-L479) 复制数组。新给 `agent.state.tools` 赋值不会自动改写已有的那份数组。本讲等每次 `prompt` 完成后才改变注册表。
+
+这两个数组仍可指向同一个工具对象。若在运行中直接改写旧对象的字段，浅拷贝无法提供隔离。可靠做法是为下一次运行构造新集合，执行器在访问资源之前再次检查权限。单纯从新集合里删除名字，无法撤销已经发生的操作。
+
 ---
 
 # 3. 如何设计第一个 Schema
@@ -1648,7 +2700,7 @@ cards.set("read", "A 完成，版本 5.8.3")
 
 Schema 验证解决的是“数据能不能按指定形状解释”。样本是否存在、用户是否允许访问、输出最大多大，需要另外检查。真实代码还会进行某些类型转换。读 [validateToolArguments](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/utils/validation.ts#L45-L69)，找到 `structuredClone` 与 `parse`。校验过程可以转换值，工具函数接收到的参数可能和模型的原始 JSON 有差异。若检测仅基于原始文本，而执行器基于转换后的值，策略就可能检查错对象。
 
-## 用 TypeScript 读懂调用签名
+## 3.1 用 TypeScript 读懂调用签名
 
 下面是去掉具体泛型细节后的接口速记。
 
@@ -1663,17 +2715,121 @@ execute(
 
 问自己：执行过程中需要显示“已扫描 3 个文件”，这句话是每次都写入最终历史，还是只更新一次界面？进度适合走 `onUpdate`。完成时需要给模型报告“找到两个依赖冲突”，要写入最终 `content`。若界面还希望显示本次读了多少字节，可以用 `details` 保存计数。
 
-## 3.1 为正常输入写一份最小返回值
+## 3.2 为正常输入写一份最小返回值
 
 ```typescript
 // 教学片段，省略函数与类型定义
 return {
-    content: [{ type: "text", text: "5.8.3" }],
+    content: [{ type: "text", text: "^6.0.0" }],
     details: { file: "package.json", field: "dependencies.typescript" }
 }
 ```
 
 把版本只写进 `details`，在程序里看起来也能取到。但常规模型对话依赖 `content`，下一次请求可能缺少回答的必要数据。反过来，把所有调试信息都塞入 `content`，既浪费上下文，又可能包含用户无意提供的本地细节。先分别列出回答和界面所需字段，再决定返回结构。
+
+## 3.3 第一个文件，建立可重复的项目样本
+
+项目里有三份文件。读清单取得依赖范围，列目录确认样本名，在源码里搜字面量 `typescript`。这里没有安装依赖，`index.ts` 只作为一份文本。命中一行不能证明这行代码参与了构建。
+
+| 工具 | 输入 | 需要报告的结果 | 不应泄露给模型的细节 |
+| --- | --- | --- | --- |
+| read | `path="package.json"` | 文件原文 | 本机临时目录的绝对路径 |
+| list | `path="."` | 排好序的三行文件名 | 临时目录之外的其他文件 |
+| search | `path="index.ts", query="typescript"` | 行号及命中行 | 全机其他同名文件的内容 |
+
+新建 `07-tools.mts`。
+
+```ts
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core"
+import { obj, str } from "@earendil-works/pi-schema"
+
+export const files = new Map([
+  ["package.json", '{"dependencies":{"typescript":"^6.0.0"}}'],
+  ["tsconfig.json", '{"compilerOptions":{"target":"ES2022"}}'],
+  ["index.ts", 'import ts from "typescript"\nconsole.log(ts.version)']
+])
+
+export async function withProject(run: (root: string) => Promise<void>) {
+  const root = await mkdtemp(join(tmpdir(), "pi-tools-"))
+  try {
+    for (const [name, text] of files) await writeFile(join(root, name), text)
+    await run(root)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+}
+
+function result(text: string): AgentToolResult<{ bytes: number }> {
+  return { content: [{ type: "text", text }], details: { bytes: Buffer.byteLength(text) } }
+}
+
+export function projectTools(root: string, wait: (id: string) => Promise<void>) {
+  const pathSchema = obj({ path: str() })
+  const searchSchema = obj({ path: str(), query: str() })
+  async function load(path: string, signal?: AbortSignal) {
+    if (!files.has(path)) throw new Error("不是本次实验文件")
+    return readFile(join(root, path), { encoding: "utf8", signal })
+  }
+  const read: AgentTool<typeof pathSchema> = {
+    name: "read", label: "读文件", description: "读取项目样本的全文",
+    parameters: pathSchema,
+    async execute(id, args, signal, update) {
+      update?.(result("读取 " + args.path))
+      const text = await load(args.path, signal)
+      await wait(id)
+      signal?.throwIfAborted()
+      return result(text)
+    }
+  }
+  const list: AgentTool<typeof pathSchema> = {
+    name: "list", label: "目录", description: "列出项目根目录 . 下的样本名",
+    parameters: pathSchema,
+    async execute(id, args, signal, update) {
+      if (args.path !== ".") throw new Error("仅支持根目录")
+      update?.(result("列出根目录"))
+      const names = (await readdir(root)).filter(n => files.has(n)).sort()
+      await wait(id)
+      signal?.throwIfAborted()
+      return result(names.join("\n"))
+    }
+  }
+  const search: AgentTool<typeof searchSchema> = {
+    name: "search", label: "查找", description: "在指定样本中搜索非空字面量并返回行号",
+    parameters: searchSchema,
+    async execute(id, { path, query }, signal, update) {
+      if (!query) throw new Error("搜索词不能为空")
+      const lines = (await load(path, signal)).split("\n")
+      const hits: string[] = []
+      for (const [i, line] of lines.entries()) {
+        signal?.throwIfAborted()
+        update?.(result("扫描 " + (i + 1) + "/" + lines.length))
+        if (line.includes(query)) hits.push((i + 1) + ":" + line)
+      }
+      await wait(id)
+      signal?.throwIfAborted()
+      return result(hits.join("\n") || "未找到")
+    }
+  }
+  return { read, list, search }
+}
+```
+
+这个模块导出工厂和创建样本的函数，直接运行不会触发读取。第 9 节的驱动程序才会调用它。可以先把 `wait` 想象成一个立即完成的函数，它只为测试控制返回顺序。
+
+## 3.4 按一行命中结果反向检查三个函数
+
+从输出 `1:import ts from "typescript"` 倒着看。
+
+1. `result` 生成文字块。`bytes` 计算回复正文的 UTF-8 字节数。它既非读取文件的字节数，也非模型的 Token 数。
+2. `search` 拿到两行，第一行匹配，第二行没有匹配，进度仍应报告 `1/2` 和 `2/2`。JavaScript 数组从 0 计数，交给用户的行号从 1 开始。
+3. `load` 把相对文件名限制在样本表中，再从磁盘读取内容。同一个函数也供 `read` 使用。`files` 在这里同时提供测试数据和允许的样本名，实际结果来自文件系统。
+4. `list` 只接受根目录 `.`，使用 `readdir` 取得名字并排序，避免断言依赖环境的返回顺序。它和搜索都不必先拿到清单的读取结果。
+5. `withProject` 用随机的新目录隔离各次运行，在 `finally` 中清理。若将来让用户指定真实项目根目录，就不能沿用删除整个根目录的清理逻辑。
+
+**小检查。** 把搜索词换成 `TypeScript`。这段字面量搜索大小写敏感，会返回“未找到”。只要输入合法、扫描完成，零命中就是有效结果。把搜索词换成空字符串则会抛错。两者采用不同的错误标志，后续模型才能决定是否需要重新组织参数。
 
 ---
 
@@ -1696,7 +2852,7 @@ flowchart LR
 
 [工具返回结构](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/types.ts#L431-L455) 的 `content` 给模型使用，`details` 适合 UI 和记录。`structuredContent` 可给程序化调用者使用。要让模型知道读取结果，请把关键内容放在 `content` 中。`onUpdate` 是进度通道，接收者不能把每次进度都当作一次完成消息。
 
-## 钩子拿到的是哪一版参数与结果？
+## 4.1 钩子拿到的是哪一版参数与结果？
 
 | 位置 | 可读取的关键字段 | 能改变的决策 |
 | --- | --- | --- |
@@ -1708,6 +2864,19 @@ flowchart LR
 对照 [钩子类型](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/types.ts#L66-L132) 与 [结果合并代码](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L862-L910)。若后置钩子返回了新的 `content`，原内容数组会被整份替换。如果没有一同返回 `structuredContent`，原来的结构化结果可能不再与文本匹配，因此会被删除。`details` 也按整个字段替换，不能指望它递归合并。
 
 **实际问题**　工具已经写了文件，随后 `afterToolCall` 抛出异常，用户看到错误。应该自动重试写入吗？先查看实际文件和写入记录，判断操作是否生效。后处理失败无法证明之前的写入没有发生。更可靠的实践是让写入本身可以核验，并让附属的审计失败有独立恢复路径。
+
+## 4.2 出错后，下一轮模型能看见什么？
+
+以 `search` 为例。四次独立实验可以复用同一个名字和 ID，放进同一批次时要给每次调用分配不同的 ID。下面假设没有改写结果的后置钩子。
+
+| 当前调用 | 失败发生在何处 | 进入函数 | 模型可依据的结果 |
+| --- | --- | --- | --- |
+| 已撤下 search，调用旧名称 | 查找工具 | 否 | 找不到工具，需重新选择能力 |
+| 缺少 query | 校验参数 | 否 | 参数无效，需补全搜索词 |
+| query 是空字符串 | 工具业务约束 | 是 | 搜索词不能为空 |
+| query 是 TypeScript | 搜索正常结束 | 是 | 未找到，`isError=false` |
+
+如果把最后两种情况都转换成空字符串，模型无法区分“根本没搜”和“已经搜完却没匹配”。如果允许错误文字原样回传，还需注意本地异常可能带有绝对路径等细节。本例由工具对非法样本返回简短说明。面向真实用户时应另行设计错误字段和可展示的内容。
 
 ---
 
@@ -1726,6 +2895,22 @@ flowchart LR
 | 从清单中发现另一个配置名 | 第二个参数来自第一个结果 | 先读一份，把结果交给模型再选路径 |
 
 第二行即使采用串行，第二项也未必应在第一项失败后继续。第三行在获得第一份结果前就没有足够信息构造第二条调用。调度顺序、错误策略、数据依赖需要分别描述。
+
+## 5.2 三项操作放进同一轮，会节省多少等待时间？
+
+做个纸上实验。预检分别需要 1、2、3 毫秒，实际执行分别等待 90、40、10 毫秒。假设没有额外开销，所有预检都通过，全部执行时间都来自可重叠的 I/O 等待。
+
+```text
+串行    0 → 1 → 91 → 93 → 133 → 136 → 146 ms
+并行    0 → 1 → 3 → 6 ms   全部准备完成
+                      ├─ A → 96 ms
+                      ├─ B → 46 ms
+                      └─ C → 16 ms
+```
+
+并行将完成批次的预计时间从 146 降到 96 毫秒。C 在第 16 毫秒就可以向界面报告结束，下一次模型请求仍然要等 A。第 9 节不比较毫秒数，改用明确的等待条件来保证输出次序。这个估算只用于理解预检、执行和整批完成三个阶段。
+
+如果 B 的预检需要用户批准并耗时 5 秒，能否让 A 先开始下载？目前这条并行路径会先收集完全部准备结果，再启动已获准的操作。要让独立的只读操作先行，可以将高风险操作放到后续明确的步骤。
 
 ---
 
@@ -1765,11 +2950,34 @@ sequenceDiagram
 ```text
 user         查询声明版本和编译目标
 assistant    提出 A、B
-toolResult   A → {"dependencies":{"typescript":"5.8.3"}}
+toolResult   A → {"dependencies":{"typescript":"^6.0.0"}}
 toolResult   B → {"compilerOptions":{"target":"ES2022"}}
 ```
 
-接下来才轮到模型根据两份输入组织回答。运行时不知道项目的业务语义，不会自动把第一份声明解析成已安装版本。实验一只检查两份原文和调用配对，上一讲的办法可以用来进一步确认第二次请求。
+接下来才轮到模型根据两份输入组织回答。运行时不知道项目的业务语义，不会自动把第一份声明解析成已安装版本。实验一将直接在模型入口保存每一份结果，核对正文和调用的配对。
+
+## 6.6 第六步：换成三个不同的工具
+
+前面为排查同名覆盖，两次调用都使用了 `read`。现在换一个新的批次，调用编号重新从 A 开始，B 换成目录工具，再增加查找工具 C。
+
+```json
+[
+  {"type":"toolCall","id":"A","name":"read","arguments":{"path":"package.json"}},
+  {"type":"toolCall","id":"B","name":"list","arguments":{"path":"."}},
+  {"type":"toolCall","id":"C","name":"search","arguments":{"path":"index.ts","query":"typescript"}}
+]
+```
+
+C 先结束，B 其次，A 最后。以下是下一次请求中工具消息的三个关键字段。换成独立工具并没有改变批次的配对规则。
+
+```text
+toolCallId   toolName  content 中的首段文字
+A            read      {"dependencies":{"typescript":"^6.0.0"}}
+B            list      index.ts\npackage.json\ntsconfig.json
+C            search    1:import ts from "typescript"
+```
+
+第 06 讲回答了“为什么会有下一轮”。这里进一步确定下一轮的输入中有三条结果，上面的扫描进度没有占用额外的消息位置。实验里的脚本模型只报告收到几份结果。若要回答用户最初的问题，可以根据这些文字分别报告声明范围、样本名和命中行。
 
 ---
 
@@ -1804,11 +3012,32 @@ toolResult   B → {"compilerOptions":{"target":"ES2022"}}
 | 都合法，A 等 B | A、B | B、A | A 成功、B 成功 |
 | B 缺参，A 等 B 的结束事件 | A | B、A | A 成功、B 错误 |
 
+## 7.2 给一份看似正常的日志找错
+
+为了在同一行里看清三次操作，约定 `+` 代表 `tool_execution_start`，`-` 代表 `tool_execution_end`，`=` 代表角色为 `toolResult` 的 `message_end`。省略进度和其他事件。
+
+```text
+记录甲  +A +B +C -C -B -A =A =B =C
+记录乙  +A +B +C -C -B -A =C =B =A
+记录丙  +A -A =A +B -B =B +C -C =C
+```
+
+三份记录都对应三个开始和三个结束。哪一份不符合本讲的默认内核路径？
+
+<details>
+<summary>展开分析</summary>
+
+记录甲允许三项并发。记录丙符合串行。记录乙把完成顺序当成了消息顺序。在原始调用顺序为 A、B、C 的并行批次中，完整的三条工具消息不会按 C、B、A 发出。先检查日志的等号究竟来自 `message_end`，还是应用在 `tool_execution_end` 中自行拼接的条目。再查日志有没有按异步存储完成的时刻重新排序。
+
+记录甲也不能证明三项都进入了工具函数。把 C 改成缺少参数的调用，仍可能出现同样的序列。进一步查看该 ID 的错误标志、进度和工具入口记录。
+
+</details>
+
 ---
 
 # 8. 源码精读：沿 A 和 B 追踪工具批次
 
-阅读时在页边留三栏，分别填写“执行函数何时开始”“事件发给谁”“历史何时写入”。以下来自 v1.12.0 的 `agent-loop.ts`，只截取相关分支。
+阅读时在页边留三栏，分别填写“执行函数何时开始”“事件发给谁”“历史何时写入”。以下摘自 v1.12.0 的运行循环及声明重放函数，只截取相关分支。
 
 ## 8.1 阅读点一：本地注册工具，模型如何知道？
 
@@ -1837,6 +3066,24 @@ const unchanged = changes.toolsAdded.length === 0 && changes.toolsRemoved.length
 没有待发 system 时，变化放在哪里？
 
 函数后半段会在首个非系统输入前插入系统消息，只有变化时才需要这一步。下一次目录已经一致，再带入普通用户问题不会因为同一个工具仍然存在就重复生成相同声明。
+
+再跟进 [getCurrentTools · transcript.ts 第 58–66 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/utils/transcript.ts#L58-L66)。
+
+```typescript
+export function getCurrentTools(messages: TranscriptMessages): Tool[] {
+    const tools = new Map<string, Tool>();
+    for (const message of messages) {
+        if (!isSystemMessage(message)) continue;
+        for (const tool of message.toolsRemoved ?? []) tools.delete(tool.name);
+        for (const tool of message.toolsAdded ?? []) tools.set(tool.name, tool);
+    }
+    return [...tools.values()];
+}
+```
+
+用第 2 节四次请求的消息做一次手算。第一次遇到系统消息，表里留下 `read`。第二次增加 `list` 与 `search`。中间那条 `toolCall(name="search")` 并不改变注册表。遇到撤下声明，先删掉 `search`；没有再添加，最终只剩 `read` 与 `list`。
+
+**为什么先删后加？** [getToolStateChanges](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/utils/transcript.ts#L150-L167) 会把同名但定义已变的工具表示成移除旧声明再添加新声明。若反向重放，刚替换的工具会消失。
 
 ---
 
@@ -1985,11 +3232,44 @@ B 被拦截  finalizedCalls = [函数 A, 现成的 B 错误结果]
 
 ---
 
+## 8.6 阅读点六：串行是否也要等到最后一个结果才发消息？
+
+第 8.2 节只读到了模式选择。进入 `executeToolCallsSequential`，找到循环尾部的几行。
+
+[agent-loop.ts · 540-589 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L540-L589)
+
+```typescript
+    await emitToolExecutionEnd(finalized, emit);
+    const toolResultMessage = createToolResultMessage(finalized);
+    await emitToolResultMessage(toolResultMessage, emit);
+    finalizedCalls.push(finalized);
+    messages.push(toolResultMessage);
+}
+```
+
+这几步位于遍历 `toolCalls` 的 `for` 循环里。A 的结束事件发完，马上创建消息并等待消息事件处理完毕，然后才准备 B。与并行路径对照，变化的不仅是任务可否同时执行，还有界面最早看见第一条完整工具结果的时机。
+
+| 观察点 | 串行 | 并行且三项都通过预检 |
+| --- | --- | --- |
+| 发出 B 的开始事件 | A 的结果已经发出 | A 的函数还没有启动 |
+| 发出 A 的结果消息 | B 尚未开始 | 所有调用都已有完成结果 |
+| 下一次模型请求 | 已收齐这批结果 | 已收齐这批结果 |
+
+### 观察重点
+
+用户看到了 `message_end(toolResult A)`。这时模型能立刻根据 A 生成回答吗？
+
+再读 [runLoop · 第 267–290 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L267-L290)。调度器等待整个批次的返回值，再把结果加入当前上下文和本次新增消息。第 05 讲的 Agent 监听器可以先看见串行路径上的 A，模型入口需要等这批调用处理完成。
+
+---
+
 # 9. 动手实验
 
-## 实验一：让 B 确定地先完成
+## 实验一：从同名调用到三个不同的文件工具
 
-**难度** ★★☆☆☆　**预计时间** 20 分钟　**前置条件** 依照阶段开头配置本地实验目录，无需 API Key。
+**难度** ★★★★☆　**预计时间** 25 分钟　**前置条件** 第 3 节的 `07-tools.mts` 与本节脚本放在同一目录。
+
+### 第一步，先消除文件系统的影响
 
 新建 `07-parallel.mts`。A 等待一把由 B 完成事件释放的锁。这个设计保证先后关系，不需要猜测两次磁盘读取谁更快。另设超时避免调度条件错误时一直等待。
 
@@ -2012,7 +3292,7 @@ f.setResponses([
   fauxAssistantMessage("读取结束")
 ])
 const samples = new Map([
-  ["package.json", '{"dependencies":{"typescript":"5.8.3"}}'],
+  ["package.json", '{"dependencies":{"typescript":"^6.0.0"}}'],
   ["tsconfig.json", '{"compilerOptions":{"target":"ES2022"}}']
 ])
 const gate = Promise.withResolvers<void>()
@@ -2060,7 +3340,7 @@ console.log("完成", finished, "历史", history.map(r => r.toolCallId))
 
 运行 `node 07-parallel.mts`。再把 `toolExecution` 改为 `"sequential"`，**同时删除 A 等待 gate 的那一行**，预期完成顺序改为 A、B。否则 A 必须等待尚未调度的 B，测试只能由超时打破僵局。这也解释了为什么真实任务应把依赖关系表达给调度器，避免在同批工具内部互相等待。
 
-## 读懂实验中的同步设计
+### 第二步，读懂实验中的同步设计
 
 `Promise.withResolvers<void>()` 提供 `promise` 和可以从外部触发的 `resolve`、`reject`。A 等在 `gate.promise` 上。B 的完成事件进入回调时，先记录 B，再执行 `gate.resolve()`。这保证了 A 恢复之前，B 的完成标识已经落入 `finished`。即使电脑很忙，测试也不依赖“A 睡 80 毫秒、B 睡 10 毫秒”这种经验值。
 
@@ -2068,7 +3348,7 @@ console.log("完成", finished, "历史", history.map(r => r.toolCallId))
 
 `history.map(r => r.toolCallId)` 核对顺序，`history.map(r => r.content[0])` 核对内容。只检查 ID 仍可能遗漏把 A 的数据装进 B 结果的错误。只检查两个内容都出现过，也可能遗漏映射颠倒。测试应同时覆盖这两个维度。
 
-## 故障实验 · 事件不等于副作用
+### 第三步，构造一个“结束了却没执行”的调用
 
 先恢复原并行示例、B 优先的断言和 A 等待 gate 的语句。把 B 的参数改成 `{}`，在 `execute` 入口记录实际进入的 ID。观察 B 的 `tool_execution_start`、`tool_execution_end` 和错误标志，并比较实际执行清单。实验原有的“全部成功”断言应当失败。思考为什么 B 仍然能够释放 gate。
 
@@ -2082,9 +3362,150 @@ console.log("完成", finished, "历史", history.map(r => r.toolCallId))
 </details>
 
 
+### 第四步，让 Agent 发现新工具，观察三种调度选择
+
+现在进入第 3 节创建的临时项目。并行组里 A 的文件读取结束后等待 B 报告完成，B 的目录查询结束后等待 C 报告完成，C 自由返回。两组串行对照都关闭这段人为等待，避免前一项等待尚未调度的后一项。这个开关只影响测试顺序，不约束正常的生产工具。
+
+新建 `07-project.mts`。
+
+```ts
+import assert from "node:assert/strict"
+import { Agent } from "@earendil-works/pi-agent-core"
+import {
+  createModels, fauxProvider, fauxAssistantMessage, fauxToolCall, getCurrentTools
+} from "@earendil-works/pi-ai"
+import { files, projectTools, withProject } from "./07-tools.mts"
+
+async function inspect(root: string, variant: "parallel" | "global" | "single") {
+  const f = fauxProvider()
+  const models = createModels()
+  models.setProvider(f.provider)
+  const bDone = Promise.withResolvers<void>()
+  const cDone = Promise.withResolvers<void>()
+  const { read, list, search } = projectTools(root, async id => {
+    if (variant !== "parallel") return
+    const dep = id === "A" ? bDone : id === "B" ? cDone : undefined
+    if (!dep) return
+    const limit = Promise.withResolvers<never>()
+    const timer = setTimeout(() => limit.reject(new Error("等待超时 " + id)), 3000)
+    try { await Promise.race([dep.promise, limit.promise]) }
+    finally { clearTimeout(timer) }
+  })
+  if (variant === "single") search.executionMode = "sequential"
+
+  const seen: string[][] = []
+  const received: string[][] = []
+  const progress: string[] = []
+  const trace: string[] = []
+  f.setResponses([
+    () => fauxAssistantMessage("等待更多工具"),
+    ctx => {
+      const names = getCurrentTools(ctx.messages).map(t => t.name)
+      if (!["read", "list", "search"].every(n => names.includes(n))) {
+        return fauxAssistantMessage("缺少工具，不能完成")
+      }
+      return fauxAssistantMessage([
+        fauxToolCall("read", { path: "package.json" }, { id: "A" }),
+        fauxToolCall("list", { path: "." }, { id: "B" }),
+        fauxToolCall("search", { path: "index.ts", query: "typescript" }, { id: "C" })
+      ], { stopReason: "toolUse" })
+    },
+    ctx => {
+      for (const m of ctx.messages) {
+        if (m.role !== "toolResult") continue
+        const block = m.content[0]
+        received.push([m.toolCallId, m.toolName,
+          block?.type === "text" ? block.text : "无文本"])
+      }
+      return fauxAssistantMessage("收到 " + received.length + " 份结果")
+    },
+    () => fauxAssistantMessage("检查结束")
+  ])
+  const agent = new Agent({
+    initialState: { model: f.getModel(), tools: [read] },
+    toolExecution: variant === "global" ? "sequential" : "parallel",
+    streamFn(m, c, o) {
+      seen.push(getCurrentTools(c.messages).map(t => t.name))
+      return models.streamSimple(m, c, o)
+    }
+  })
+  agent.subscribe(e => {
+    if (e.type === "tool_execution_start") trace.push("+" + e.toolCallId)
+    if (e.type === "tool_execution_update") {
+      progress.push(e.toolCallId + ":" + e.partialResult.content[0].text)
+    }
+    if (e.type === "tool_execution_end") {
+      trace.push("-" + e.toolCallId)
+      if (e.toolCallId === "C") cDone.resolve()
+      if (e.toolCallId === "B") bDone.resolve()
+    }
+    if (e.type === "message_end" && e.message.role === "toolResult") {
+      trace.push("=" + e.message.toolCallId)
+    }
+  })
+
+  await agent.prompt("准备检查")
+  agent.state.tools = [read, list, search]
+  await agent.prompt("读取清单，列根目录，在 index.ts 搜 typescript")
+  agent.state.tools = [read, list]
+  await agent.prompt("结束检查")
+
+  const all = ["read", "list", "search"]
+  assert.deepEqual(seen, [["read"], all, all, ["read", "list"]])
+  assert.deepEqual(received, [
+    ["A", "read", files.get("package.json")],
+    ["B", "list", "index.ts\npackage.json\ntsconfig.json"],
+    ["C", "search", '1:import ts from "typescript"']
+  ])
+  const history = agent.state.messages.filter(m => m.role === "toolResult")
+  assert.deepEqual(history.map(m => m.toolCallId), ["A", "B", "C"])
+  assert.ok(history.every(m => !m.isError))
+  assert.deepEqual(progress.filter(p => p.startsWith("C:")), ["C:扫描 1/2", "C:扫描 2/2"])
+  assert.equal(progress.length, 4)
+  assert.equal(trace.join(" "), variant === "parallel"
+    ? "+A +B +C -C -B -A =A =B =C"
+    : "+A -A =A +B -B =B +C -C =C")
+  console.log(variant, trace.join(" "))
+}
+
+await withProject(async root => {
+  for (const mode of ["parallel", "global", "single"] as const) {
+    await inspect(root, mode)
+  }
+})
+```
+
+### 第五步，对照同一组调用的三条轨迹
+
+运行 `node 07-project.mts`。同一个临时目录下依次使用三份新的 Agent 状态。每份先进入准备阶段，第二次 `prompt` 完成三项检查，第三次 `prompt` 确认搜索工具已经撤下。
+
+```text
+parallel +A +B +C -C -B -A =A =B =C
+global   +A -A =A +B -B =B +C -C =C
+single   +A -A =A +B -B =B +C -C =C
+```
+
+1. 对照 `seen` 和 `received`。前者每次请求都写一项，三次输入触发四次请求。后者只在第三次请求收集工具消息，不从本地函数的返回值直接取得答案。
+2. 展开 `trace`。第一行三个开始事件都在第一个结束之前。后两行只有前一条消息完成后，才出现下一项开始。`single` 只改动 `search.executionMode`，前面的读取与目录工具也受到了影响。
+3. 查看 `progress`。读取和目录各发一次进度，搜索发两次。`progress` 合计四项，`history` 仍然只有三条工具结果。我们只限定搜索自身两次进度的顺序，允许不同工具的进度交错。
+4. 观察 `received` 的第三列。若把 `list` 的返回内容改为 JSON 数组，次序仍然正确，这一列会先暴露接口变化。决定改断言之前，先确认调用方约定的是换行文本还是 JSON。
+
+### 第六步，故意漏掉一次注册
+
+把 `agent.state.tools = [read, list, search]` 改成 `[read, list]`，保留其他代码，在 `seen` 断言前打印 `seen, trace`。预测哪一条断言首先失败。
+
+<details>
+<summary>参考结果和原因</summary>
+
+第二次模型请求只看见两个名字，直接回答“缺少工具，不能完成”。缺少了原定的工具批次，也缺少了自然产生的下一轮。最后一次输入因此会取到原定用于汇总结果的第三条模拟响应。此次 `seen` 只有三项，`trace` 为空，最先失败的是声明列表断言。此时去排查文件路径没有帮助，工具函数尚未执行。
+
+恢复原代码。把最后的 `agent.state.tools = [read, list]` 删掉，再运行。你会看到三项检查全部成功，第四次请求却仍能看见 `search`。这说明检查能否调用与检查撤下是否生效，需要分别保存证据。
+
+</details>
+
 ## 实验二：不经过模型，直接检验工具的执行边界
 
-**难度** ★★★☆☆　**预计时间** 20 分钟　**前置条件** 依照阶段开头配置本地实验目录，无需 API Key。
+**难度** ★★★☆☆　**预计时间** 15 分钟　**前置条件** 依照阶段开头配置本地实验目录，无需 API Key。
 
 准备一个可以观察到每一步的小工具。直接调用 [runToolCall](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L793-L822)，它执行单项准备、校验、钩子和实际操作，不产生主循环事件，也不会自动将结果写回消息列表。这个入口很适合验证某个限制到底有没有让函数停止。
 
@@ -2098,12 +3519,14 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai"
 
 const schema = obj({ path: str() })
 const marks: string[] = []
+let unavailable = false
 const tool: AgentTool<typeof schema> = {
   name: "read", label: "依赖检查", description: "只读项目清单",
   parameters: schema,
   async execute(id, params) {
     marks.push("execute")
-    return { content: [{ type: "text", text: "5.8.3" }], details: { id, path: params.path } }
+    if (unavailable) throw new Error("样本暂时不可读")
+    return { content: [{ type: "text", text: "^6.0.0" }], details: { id, path: params.path } }
   }
 }
 
@@ -2135,19 +3558,25 @@ assert.deepEqual(denied.slice(0, 2), [true, "before"])
 assert.deepEqual(allowed, [
   false, "before>execute>after", { type: "text", text: "已核验版本" }
 ])
-console.log("缺参、拒绝、放行三条路径均符合预期")
+unavailable = true
+const failed = await probe({ path: "package.json" })
+assert.deepEqual(failed, [
+  true, "before>execute>after", { type: "text", text: "样本暂时不可读" }
+])
+console.log("缺参、拒绝、放行、执行异常四条路径均符合预期")
 ```
 
 第一条缺少 `path`，停在校验处。第二条结构合法，仍然被样本策略拒绝。第三条确实执行，随后钩子用“已核验版本”覆盖了具体版本。想让模型报告数值时，这个钩子就需要调整。尝试保留原始 `result.content`，改在 `details` 中添加状态，比较最终结果。
 
-每次 `probe` 单独运行，故意复用同一个 ID 便于比较。若把三条调用放进同一模型响应，应分别使用不同 ID。这里的路径判断只验证内存样本名，既没有访问真实文件系统，也没有建立沙箱。
+每次 `probe` 单独运行，故意复用同一个 ID 便于比较。若把四条调用放进同一模型响应，应分别使用不同 ID。这里的路径判断只验证内存样本名，既没有访问真实文件系统，也没有建立沙箱。
 
-## 逐步检查实验二
+### 逐步检查实验二
 
 1. 在 `probe({})` 返回前记录 `marks`。没有一条标记，说明它连 `before` 都没有进入。
 2. 传入 `notes.txt` 后只见 `before`。这次结构合法，策略拦在执行之前。
 3. 传入允许的路径，确认 `before>execute>after`。比较函数返回的原文和最后一项断言，你会发现具体数值消失了。
-4. 将后置返回改为只提供 `details`。相应地把期望正文改为 `5.8.3`，复核策略没有改变用户所需的证据。
+4. 最后模拟一次暂时不可读。虽然操作失败，`after` 依然能看见 `isError=true`。钩子没有覆盖这次失败，最终的正文保留了抛出的原因。
+5. 将后置返回改为只提供 `details`。相应地把期望正文改为 `^6.0.0`，复核策略没有改变用户所需的证据。
 
 ---
 
@@ -2155,11 +3584,11 @@ console.log("缺参、拒绝、放行三条路径均符合预期")
 
 ## 10.1 是否所有 read 都适合并发？
 
-本讲的两个只读样本彼此独立。如果第一个读取会改变当前工作目录、依赖共享文件游标，或服务对每个用户有严格并发限制，就还需隔离共享状态或限制并发。先问“是否存在共同可变资源”，再决定默认模式。
+本讲的清单、目录与源码在测试期间都保持不变。如果第一个读取会改变当前工作目录、依赖共享文件游标，或服务对每个用户有严格并发限制，就还需隔离共享状态或限制并发。先问“是否存在共同可变资源”，再决定默认模式。
 
 ## 10.2 通过参数校验就可以读磁盘吗？
 
-一个合法的字符串也可能指向业务范围外的文件。本例用内存白名单避免真实文件访问。真正开放读取时还要落实访问边界、解析最终路径、控制资源使用及处理取消。验证必填字段不能推出调用已经获得授权。
+一个合法的字符串也可能指向业务范围外的文件。第一组实验只访问程序自己创建的临时样本，第二组用内存样本单独验证调用策略。真正开放读取时还要落实访问边界、解析最终路径、控制资源使用及处理取消。验证必填字段不能推出调用已经获得授权。
 
 ## 10.3 为什么后置钩子修改内容时要考虑结构化结果？
 
@@ -2174,12 +3603,13 @@ console.log("缺参、拒绝、放行三条路径均符合预期")
 # 11. 本讲知识地图
 
 ```text
-一条助手响应
-├── 取出带 ID 的调用
-├── 选择整批执行模式
-├── 准备：取消、名称、参数、策略
-├── 执行：函数、进度、异常、后处理
-└── 结果：完成事件、配对消息、是否继续
+应用注册可执行工具 → 系统消息记录变更 → 模型发现当前声明
+└── 一条助手响应
+    ├── 取出带 ID 的调用
+    ├── 选择整批执行模式
+    ├── 准备：取消、名称、参数、策略
+    ├── 执行：函数、进度、异常、后处理
+    └── 结果：完成事件、配对消息、是否继续
 ```
 
 # 12. 课后练习
@@ -2216,12 +3646,21 @@ console.log("缺参、拒绝、放行三条路径均符合预期")
 
 ## 12.3 执行过程推演题
 
-A、B 同批，A 等待 B 的结束事件。B 参数缺失。请预测开始事件顺序、进入函数的 ID、结束事件顺序、结果消息顺序和成功标志。若改成串行但不移除等待会怎样？
+在 `07-parallel.mts` 原始并行场景中，A、B 同批，A 等待 B 的结束事件。B 参数缺失。请预测开始事件顺序、进入函数的 ID、结束事件顺序、结果消息顺序和成功标志。若改成串行但不移除等待会怎样？
 
 <details>
 <summary>点击查看参考答案</summary>
 
 并行时开始 A、B，实际只有 A 进入函数，结束 B、A，历史为 A 成功、B 失败。B 在准备期间就触发了结束回调，A 启动时等待条件已经满足。串行时 A 等待尚未调度的 B，本例只能等 3 秒定时器调用 `gate.reject`，使 A 以错误收尾后再准备 B。这里只在等待前检查信号，`gate.promise` 没有订阅信号，等待期间调用 `agent.abort()` 无法直接唤醒 A。若需要立即中止，应让等待本身监听并处理取消信号。
+
+</details>
+
+**加一道变化题。** 在 `07-project.mts` 中移除调用 C，仍注册了声明串行的 `search`。全局允许并行，不加人为等待。A 和 B 还需要串行吗？如果 B 先返回，两条结果消息应怎样排序？
+
+<details>
+<summary>参考推演</summary>
+
+请求集合只有 `read` 与 `list`，两者没有要求串行。`some` 没有命中，允许并发。结束事件是 B、A，而两条结果消息仍按 A、B 顺序发出。若直接改实验代码，还要调整调用数量、进度、汇总和顺序断言，不能继续期待三项结果。
 
 </details>
 
@@ -2245,9 +3684,9 @@ A、B 同批，A 等待 B 的结束事件。B 参数缺失。请预测开始事�
 | 顺序 | 源码位置 | 阅读目标 |
 | --- | --- | --- |
 | 1 | [AgentTool](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/types.ts#L485-L519) | 区分执行接口、调度约束和工具声明 |
-| 2 | [declareToolChanges](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L342-L383) | 找到工具声明的差异计算 |
+| 2 | [重放声明](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/utils/transcript.ts#L58-L66) 与 [declareToolChanges](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L342-L383) | 找到工具声明的差异计算 |
 | 3 | [executeToolCalls](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L518-L533) | 判断串行模式的作用范围 |
-| 4 | [并行执行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L592-L660) | 找出启动任务与写入消息的位置 |
+| 4 | [串行执行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L540-L589) 与 [并行执行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L592-L660) | 找出启动任务与写入消息的位置 |
 | 5 | [validateToolArguments](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/utils/validation.ts#L45-L69) | 识别执行参数与原始输入的区别 |
 | 6 | [prepareToolCall](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L708-L779) | 区分直接返回与准备完成 |
 | 7 | [runToolCall](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L793-L822) | 阅读独立实验入口 |
@@ -2259,43 +3698,72 @@ A、B 同批，A 等待 B 的结束事件。B 参数缺失。请预测开始事�
 
 # 14. 本讲总结
 
-回到开头的两张 `read` 卡片。先检查调用块里的 ID，确认模型确实给了两个不同路径。再看准备记录与函数入口，确认两项都进入执行。最后按 ID 对照结果正文与下一次模型输入。只要找出第一处与预期不符的记录，就能把问题缩小到对应环节。
+同一个项目检查已经能使用三个工具。哪一张卡片该显示导入行，哪一份模型输入包含版本号，现在都可以沿着调用 ID 验证。
 
-请分别画一条“合法但被拒绝”和一条“允许且执行成功”的轨迹。在轨迹上标出以下四个事实。
+**第一，应用注册实现，模型看见声明。** 每次运行前调整工具集合，下一次请求能从系统消息中恢复当时的可用能力。
 
-- 工具名决定查找哪个实现，调用 ID 区分这一次操作。
-- 结构正确和获得授权需要分别核实。
-- 并行批次可以先结束 B，再按 A、B 发出结果消息。
-- 错误结果、真实副作用和下一次请求看到的内容分别需要证据。
+**第二，名称决定调用哪个工具，ID 区分哪一次调用。** 两次 `read` 的参数、进度、结果各自配对。
+
+**第三，开始事件早于校验。** 缺参、策略拒绝和真实执行失败都能产生错误结果，函数入口记录可以帮你定位失败阶段。
+
+**第四，执行模式影响整个批次。** 只有 `search` 要求串行时，同批的 `read` 和 `list` 也会逐个执行。
+
+**第五，完成顺序和历史顺序可以不同。** 搜索先返回，界面可以立即更新，下一轮模型依然按读取、目录、搜索的顺序收到结果。
 
 ---
 
 # 15. 下一讲预告
 
-报告正在生成，用户先发来“完成后补一份升级清单”，随后又要求“现在只写一行”。哪条应先进入下一次请求？如果用户按下停止，B 还会执行吗？下一讲保持同样的工具场景，用两条队列和一个可控的写入点来验证答案。
+## 第 08 讲：Steering、Follow-up 与中断机制
 
-[继续学习第 08 讲](#lesson-08)
+清单已经开始读取，用户突然改口。
+
+> 只报版本，别再去查编译目标了。做完再补一份升级清单。
+
+如果读取尚未返回，什么时候能改变下一次模型请求？按下停止和发送这句话，会得到同样的结果吗？
+
+| 学习内容 | 要解决的问题 |
+| --- | --- |
+| Steering | 当前工作还在进行时，怎样改变接下来的决定？ |
+| Follow-up | 如何让追加任务等到原来的任务告一段落？ |
+| 消息队列 | 多条输入会在哪一轮出现？ |
+| AbortSignal | 哪些执行点能及时停止，哪些已经产生结果？ |
+| 中断后的状态 | 如何处理旧队列、历史和待完成的操作？ |
+
+下一讲将让读取停在一个可观察的位置，分别运行原任务、插入指令和取消操作，再比较不同路径实际访问过的文件。
+
+[上一讲 · 第 06 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/03-runtime.md#lesson-06) · [课程总览](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/README.md) · [下一讲 · 第 08 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/03-runtime.md#lesson-08)
 
 ---
 
 <a id="lesson-08"></a>
 
-# 第 08 讲：Steering、Follow-up 与中断
+# 第 08 讲：Steering、Follow-up 与中断机制
 
 > **课程名称**：《Pi Agent 框架深度解析：从极简内核到可扩展 Agent》  
 > **课程阶段**：第三阶段 · 让模型、工具和用户输入协同工作  
 > **源码版本**：[Pi v1.12.0](https://github.com/earendil-works/pi/tree/v1.12.0)  
 > **预计学习时间**：120 分钟  
 > **难度等级**：★★★★☆
+
 ---
 
 ## 0. 本讲导读
 
-助手正在生成项目依赖报告。你先追加一句“写完再给我升级清单”，随即发现报告太长，又发来“当前这份只写一行”。最后看到状态变成“正在保存”，于是按下停止。
+第 07 讲里，用户可以一口气查版本、列目录、搜索导入行。现在来改一个小地方。先让助手读 `package.json`，等它确认项目里有 TypeScript，再决定是否需要查 `tsconfig.json`。
+
+```text
+你    查声明版本和编译目标。
+助手  正在读取 package.json……
+你    做完再补一份升级清单。
+你    等等，只报版本，别再去查编译目标。
+```
+
+光标还停在“正在读取”。用户的两句话都已经发出，为什么进度条还在动？如果用户在下一项保存任务里按下“停止”，它和刚才那句“等等”有什么不同？
 
 如果你正在写这个界面，会遇到三个不同的问题。
 
-1. 先发的升级清单和后发的格式要求，谁应该先到达模型？
+1. 先发的升级清单和后发的范围调整，谁应该先到达模型？
 2. 发送调整消息后，当前工具如果仍在读取文件，是否说明框架没有响应？
 3. 按下停止后，怎么判断保存动作有没有真正发生？下一个任务能立即提交吗？
 
@@ -2317,10 +3785,12 @@ A、B 同批，A 等待 B 的结束事件。B 参数缺失。请预测开始事�
 | 15 分钟 | 用户意图与接口 | 三类交互决策表 |
 | 20 分钟 | 队列和运行边界 | 三次请求的快照 |
 | 20 分钟 | 两条生命周期与事件 | 检查点时序图 |
-| 25 分钟 | 源码精读 | 五个可定位的调度分支 |
-| 40 分钟 | 消息、取消实验与工程复盘 | 两个可运行脚本和恢复规则 |
+| 25 分钟 | 源码精读 | 六个可定位的调度分支 |
+| 40 分钟 | 消息、取消实验与工程复盘 | 三份可运行脚本和一份恢复规则 |
 
 ---
+
+这一次会保留整个运行过程，重复执行三遍。原任务应该读两个文件。有效的修正应该让第二个读取不再发生。立即取消则应让第一个读取停在交付结果之前。第 9 节会把这三个判断分别写成断言。
 
 # 1. 三句话对应三种操作
 
@@ -2333,6 +3803,31 @@ A、B 同批，A 等待 B 的结束事件。B 参数缺失。请预测开始事�
 | “停下来。” | `abort()` | 将当前运行的取消信号置为已取消，处理者需要配合 |
 
 Steering 无法撤回已经提交给模型的输入，也不保证跳过当前批次中尚未结束的调用。若业务要求写入前必须获得确认，应在执行边界实施检查，不能把用户可能来得及发送调整消息当成授权机制。
+
+## 1.1 把“不要再读 B”放到两个不同的时刻
+
+先借用上一讲的 A、B。A 是读取清单，B 是读取配置。下面两条轨迹最终都可能显示“只回答版本”。
+
+```text
+场景甲  助手提出 [A,B] → 并行读取 A 和 B → 用户提交修正 → 报告只显示版本
+场景乙  助手提出 [A]   → 读取 A 期间用户提交修正 → 助手没有再提出 B
+```
+
+哪次节省了 B 的读取？第二次。场景甲中，B 的开始甚至可能早于这句话。即使助手后来照做，已经读取过的数据也不会因此消失。场景乙把是否读取 B 留到下一次模型请求才决定，为调整提供了一个可以介入的时刻。
+
+若将任务换成“执行保存，然后报告”，风险更明显。报告里不提保存，不能证明文件没变。因此我们分别记录了三件事：调用是否进入函数、是否完成操作、结果是否交给下一轮模型。
+
+## 1.2 能不能再发一次 prompt？
+
+第 05 讲中，活动运行尚未结束时，第二次 `agent.prompt` 会被拒绝。也不宜把“调整”做成先 `await running` 再发一个新问题。那样代码完全可以通过，用户却可能已等到了不想要的完整报告。
+
+```typescript
+// 教学反例，假设 running 已持有当前任务的 Promise
+await running
+await agent.prompt("只报版本")
+```
+
+这个实现创建了一个新的 Run。要在当前 Run 中修正接下来的推理，需要给运行循环一个能在适当时刻读到的输入来源。
 
 ---
 
@@ -2347,6 +3842,30 @@ Pi 让应用在提交时明确选择两种意图。Steering 改变接下来要�
 试着把“只写一行”作为 `followUp`。当前任务仍然可能完成一份多段报告，然后下一次请求才收到“只写一行”。用户看到的就是报告写完之后又被重写了一次。
 
 再把“补一份升级清单”作为 `steer`。它可能和刚读回来的项目依赖一起进入下一次请求，改变原任务的范围。若用户希望先拿到当前报告，界面就应该提供可区分的提交方式，并说明内容现在是等待处理还是已进入请求。
+
+## 2.2 先用十行调度逻辑决定谁先走
+
+把第 06 讲的双层循环缩短为下面的教学伪代码。只保留普通轮末与自然退出点，省略错误、显式继续和准备阶段的补取。
+
+```typescript
+let input = [question]
+for (;;) {
+  const turn = await askAndRunTools(input)
+  input = steering.take()
+  if (turn.needsToolResult || input.length > 0) continue
+
+  input = followUps.take()
+  if (input.length === 0) break
+}
+```
+
+第一轮读取成功，`needsToolResult` 为真。即使 `steering.take()` 什么也没拿到，也必须把工具结果送回模型。此时根本没有运行 `followUps.take()`。第二轮如果只生成文字，并且没有修正，程序才会走到后续任务。
+
+在普通的一条 FIFO 队列上也能附加标签、扫描并选出第一条修正，但那样等价于自己维护了两个可独立选择的集合。真正要表达的是两种不同的触发条件。
+
+## 2.3 连续输入会不会使后续任务一直等待？
+
+会。只要新的工具调用或者持续到达的修正让内层循环保持工作，后续任务就可能迟迟无法进入模型。这个选择保护了当前任务的连续性。若产品要求“最多等待一分钟”，需要在应用层记录排队时长，提供取消、撤回或重新安排任务的操作。把后续任务悄悄升级为当前指令，有可能改变用户的原意。
 
 ---
 
@@ -2379,6 +3898,20 @@ agent.steer(correction)
 ```
 
 这个调用只将修正放入队列。若在 Agent 空闲时使用，单独入队也不会自行启动模型请求。启动入口仍然是 `prompt`，或满足恢复条件时的 `continue`。
+
+## 3.2 一条输入有几个可观察位置？
+
+为修正创建一个 `UserMessage`，内容为“只报版本”。应用自己的待发记录可以另带 `draftId`，本讲保留 Pi 的标准消息字段。在下面的时间线上，每一行都能问“下一次点击撤回还有用吗”。
+
+| 时刻 | 谁持有这条内容 | 此时清空原队列会怎样 |
+| --- | --- | --- |
+| 输入框里尚未发送 | UI | 没有可清理的队列项 |
+| 调用 `steer` 后尚未到检查点 | Steering 队列 | 清理该队列会移除它，也会移除同队列的其他待发项 |
+| 轮末已取出，准备下一轮 | 循环局部变量 `pendingMessages` | 原队列已不能撤回该项 |
+| 发出对应 `message_end` | Agent 历史已有这条消息 | 需要按历史和执行状态处理 |
+| 新请求已构造 | 模型调用链已接收上下文 | 清空原队列不会改写已经构造的输入 |
+
+同一句“只报版本”允许被发送两次。若界面以文本为唯一键，撤回一次就可能把另一次也删掉。第 07 讲用调用 ID 区分两个 `read`，同理界面需要自己的输入标识。待发条目和真正进入对话的消息如何配对，应由应用明确记录。
 
 ---
 
@@ -2415,6 +3948,27 @@ flowchart TD
 
 如果要验证最后一列，需要独立的证据。尤其是预设模型，即使你完全删掉修正消息，它仍然能返回一行文字。
 
+## 4.2 从一次点击追到实际执行
+
+```mermaid
+sequenceDiagram
+    actor U as 用户
+    participant Q as 队列
+    participant A as Agent
+    participant T as 正在等待的工具
+    U->>A: steer 只报版本
+    A->>Q: 保存指令
+    Note over T: 等待继续，signal.aborted 仍为 false
+    U->>A: abort
+    A-->>T: signal.aborted 变为 true
+    T-->>A: 抛出取消错误
+    A->>A: 处理工具结果和后续轮次
+    Note over Q,A: 核对哪些项已消费，哪些仍在等待
+    A-->>U: 外层等待结束
+```
+
+注意图中最后三步。取消操作在调用者一侧很快就返回了。工具内部若在等待一个忽略信号的 Promise，等待本身仍可能持续到自然结束。即使工具配合并立即退出，运行时仍要形成配对的结果消息、完成订阅者处理、清理临时状态。应用应为这一段时间保留“正在停止”状态。
+
 ---
 
 # 5. 选择、消费与清理
@@ -2443,6 +3997,30 @@ Follow-up   F1 补清单      F2 解释风险
 
 从 `drain` 返回后，消息可能还在运行时的 `pendingMessages` 里等待处理。此时清空队列无法追回刚取出的消息。反过来，直接调用 `clearAllQueues` 后也能看到队列为空，模型可能从未收到那些文字。要把等待状态改成“已送入模型”，应在实际请求边界核对。
 
+## 5.2 把清理策略写在提交策略旁边
+
+| 目的 | 使用的入口 | 边界 |
+| --- | --- | --- |
+| 显示当前是否有人在等待 | `hasQueuedMessages()` | 布尔值不包含数量 |
+| 预览下一批 | `peekQueuedMessages()` | 看不到被优先队列遮住的另一批 |
+| 丢弃尚未取出的调整 | `clearSteeringQueue()` | 不清后续任务 |
+| 暂停安排后续任务 | `clearFollowUpQueue()` | 需要自行保留准备恢复的内容 |
+| 放弃全部待发输入 | `clearAllQueues()` | 不会停止正在执行的工具 |
+| 停止正在执行的工作 | `abort()` 然后由外层等待 | 不保证队列仍保持调用前的内容 |
+
+**推演。** F1 和 S1 都在队列中，当前预览只有 S1。调用 `clearSteeringQueue()` 之后，你预期看到空数组吗？这次预览会露出 F1。如果产品希望恢复每一条未发送的输入，在最初入队时就要单独保存它们。反复调用预览不会遍历整个队列。
+
+## 5.3 将“下一批”翻译成请求次数
+
+假设第一轮已经请求工具，后面模型只回普通文字。S1 和 S2 都在工具返回前入队。
+
+```text
+逐条   请求 1  原问题       请求 2  工具结果 + S1    请求 3  S2
+全取   请求 1  原问题       请求 2  工具结果 + S1 + S2
+```
+
+把 S1 和 S2 全部换成后续任务。两种模式都需要先有一次只含新增工具结果的请求，拿到报告，之后才轮到后续输入。第 9 节会特意打印一个 `[]` 表示“这次请求没有新的用户文字”，防止少算这一轮。
+
 ---
 
 # 6. 同一次运行里三条请求的生命周期
@@ -2465,7 +4043,7 @@ sequenceDiagram
     L->>S: 取调整消息
     S-->>L: 只写一行
     L->>M: 请求 2，含文件结果和新格式要求
-    M-->>L: 5.8.3
+    M-->>L: ^6.0.0
     Note over L: 第二轮结束，当前工作可以停止
     L->>F: 取后续任务
     F-->>L: 补清单
@@ -2492,7 +4070,7 @@ steer("只写一行") 后      F=[补清单]    S=[只写一行]
 
 ## 6.3 第三步：读取完成并选择 steering
 
-结果消息携带版本 `5.8.3`。普通轮次的 `finishTurn` 未要求立即结束，于是轮末取得修正。下一次请求可以同时消费工具结果和“只写一行”，无需额外为修正再单独请求一次。
+结果消息携带版本 `^6.0.0`。普通轮次没有命中要求立即结束的 `finishTurn` 决定，于是轮末取得修正。下一次请求可以同时消费工具结果和“只写一行”，无需额外为修正再单独请求一次。
 
 ## 6.4 第四步：模型返回简短报告
 
@@ -2500,17 +4078,30 @@ steer("只写一行") 后      F=[补清单]    S=[只写一行]
 请求二的消息片段
 user          查版本
 assistant     read(...)
-toolResult    5.8.3
+toolResult    ^6.0.0
 user          只写一行
 
-响应二         5.8.3
+响应二         ^6.0.0
 ```
 
 这次没有新调用，也没有新修正。内层循环此时本可停止，外层才检查 F。即使 F 的提交时间更早，普通轮末也不会优先取它。
 
 ## 6.5 第五步：处理 follow-up，结束此次 Run
 
-第三次请求在原有历史之后增加了 `assistant("5.8.3")` 和 `user("补清单")`。模型返回清单。两条队列为空且没有显式继续，底层运行结束。在本例中，总数是一个 Run、三个 Turn、一次读取、三个用户输入。
+第三次请求在原有历史之后增加了 `assistant("^6.0.0")` 和 `user("补清单")`。模型返回清单。两条队列为空且没有显式继续，底层运行结束。在本例中，总数是一个 Run、三个 Turn、一次读取、三个用户输入。
+
+## 6.6 只数轮次，能看出任务方向变了吗？
+
+把本讲开头的清单任务也跑三次请求。为方便阅读，把“只报版本，别再去查编译目标”记作 S，把“补一份升级清单”记作 F。
+
+| 请求 | 原任务 | A 等待期间依次排入 F 和 S |
+| --- | --- | --- |
+| 第 1 次 | 问题 → 申请读 A | 问题 → 申请读 A |
+| 第 2 次 | A 的结果 → 申请读 B | A 的结果和 S → 直接报告版本 |
+| 第 3 次 | B 的结果 → 报告版本和目标 | 已有报告和 F → 提供清单 |
+| 实际完成的工具 | A、B | 只有 A |
+
+两列的请求总数完全相同。左列需要第二份证据，右列需要另一个回答。想证明调整改变了任务，至少还需要两份记录。第一份是第二次请求收到的用户文字，第二份是实际进入 `read` 的路径。下一节会把这两个观察点放进同一个可重复的程序。
 
 ---
 
@@ -2520,12 +4111,12 @@ user          只写一行
 
 | 消息到达时间 | 当前请求已构造吗？ | 典型处理方式 |
 | --- | --- | --- |
-| 入口第一次取队列之前 | 尚未构造 | 可进入本轮 |
-| 下一轮准备耗时较长，第一次未取到 steering | 仍在准备 | 准备结束后有一次补取机会 |
+| 普通启动首次取 steering 之前 | 尚未构造 | 可进入本轮 |
+| 下一轮准备耗时较长，已有待发消息为空 | 仍在准备 | 准备结束后有一次补取机会 |
 | `prepareRequest` 进行期间 | 本轮消息列表已经选定 | 不在该钩子之后再轮询，等后续检查点 |
 | 工具批次执行期间 | 已获得当前响应 | 等该批次完成再调整下一步 |
 
-打开 [不在 prepareRequest 后再次轮询的测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/test/agent-loop.test.ts#L1581-L1625)，给每次 `getSteeringMessages` 调用编号。再比较 [prepareNextTurn 期间的消息测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/test/agent-loop.test.ts#L1703)。两个名字很接近，发生的时间点却不同。前者准备即将发出的请求，后者准备下一轮可能需要的上下文快照。
+打开 [不在 prepareRequest 后再次轮询的测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/test/agent-loop.test.ts#L1581-L1625)，给每次 `getSteeringMessages` 调用编号。再比较 [prepareNextTurn 期间的消息测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/test/agent-loop.test.ts#L1703-L1740)。两个名字很接近，发生的时间点却不同。前者准备即将发出的请求，后者准备下一轮可能需要的上下文快照。
 
 这里使用的是检查点式调度。运行时只在特定位置接受新的输入，避免在请求体构造到一半时由另一个异步任务插入消息。用户实际等待多久，取决于距下个检查点还有多少工作。
 
@@ -2545,11 +4136,174 @@ message_end             追加对应的 toolResult
 
 `ready` 来自实验代码，并非 Pi 事件。单独添加它可以精确地区分“请求已被调度”和“函数已经执行到提交之前”。如果把取消放在开始事件回调里，工具可能根本不会进入函数体，就测不到执行中断的路径。
 
+## 7.3 做一个能停在读取中途的实验台
+
+让工具固定停在“接到路径，却还没有返回文件内容”的位置。与第 07 讲使用真实临时文件不同，这里把内容移回内存，用一个可取消的事件等待模拟较慢的读取。这样无论本机磁盘多快，三次输入都能落在同一位置。
+
+新建 `08-live.mts`。
+
+```ts
+import assert from "node:assert/strict"
+import { EventEmitter, once } from "node:events"
+import { Agent } from "@earendil-works/pi-agent-core"
+import { obj, str } from "@earendil-works/pi-schema"
+import {
+  createModels, fauxProvider, fauxAssistantMessage, fauxToolCall,
+  type Message, type UserMessage
+} from "@earendil-works/pi-ai"
+
+const question = "查声明版本和编译目标"
+const correction = "只报版本，别再去查编译目标"
+const follow = "补一份升级清单"
+const user = (content: string): UserMessage => ({ role: "user", content, timestamp: Date.now() })
+const files = new Map([
+  ["package.json", '{"dependencies":{"typescript":"^6.0.0"}}'],
+  ["tsconfig.json", '{"compilerOptions":{"target":"ES2022"}}']
+])
+
+function inputs(messages: readonly Message[]) {
+  return messages.flatMap(m => m.role !== "user" ? []
+    : typeof m.content === "string" ? [m.content]
+    : m.content.flatMap(b => b.type === "text" ? [b.text] : []))
+}
+
+function decide(messages: readonly Message[]) {
+  const ask = (id: string, path: string) => fauxAssistantMessage(
+    fauxToolCall("read", { path }, { id }), { stopReason: "toolUse" })
+  const tail = inputs(messages).at(-1)
+  const results = messages.filter(m => m.role === "toolResult")
+  function lookup(id: string) {
+    const item = results.find(r => r.toolCallId === id)
+    const block = item?.content[0]
+    if (item?.isError || block?.type !== "text") return
+    return JSON.parse(block.text)
+  }
+  if (!results.length) return ask("A", "package.json")
+  const pkg = lookup("A")
+  if (!pkg) return fauxAssistantMessage("未能读取清单")
+  const version = pkg.dependencies.typescript
+  if (tail === follow) return fauxAssistantMessage("核对锁文件，再运行类型检查")
+  if (tail === correction) return fauxAssistantMessage(version)
+  if (!results.some(r => r.toolCallId === "B")) return ask("B", "tsconfig.json")
+  const config = lookup("B")
+  return fauxAssistantMessage(config
+    ? version + "\n" + config.compilerOptions.target : "未能读取配置")
+}
+
+async function run(action: "original" | "steer" | "abort") {
+  const f = fauxProvider()
+  const models = createModels()
+  models.setProvider(f.provider)
+  const ready = Promise.withResolvers<void>()
+  const io = new EventEmitter()
+  const entered: string[] = []
+  const completed: string[] = []
+  const seen: string[][] = []
+  f.setResponses([1, 2, 3, 4].map(() => ctx => decide(ctx.messages)))
+  const agent = new Agent({
+    initialState: {
+      model: f.getModel(),
+      tools: [{
+        name: "read", label: "读样本", description: "读一份项目文件",
+        parameters: obj({ path: str() }),
+        async execute(id, { path }, signal) {
+          entered.push(path)
+          if (id === "A") {
+            const resumed = once(io, "release", { signal })
+            ready.resolve()
+            await resumed
+          }
+          signal?.throwIfAborted()
+          const text = files.get(path)
+          if (!text) throw new Error("没有此样本")
+          completed.push(path)
+          return { content: [{ type: "text", text }], details: { id } }
+        }
+      }]
+    },
+    streamFn(m, c, o) {
+      seen.push(inputs(c.messages))
+      return models.streamSimple(m, c, o)
+    }
+  })
+  const running = agent.prompt(question)
+  await Promise.race([ready.promise, running.then(() => { throw Error("未启动 A") })])
+  assert.deepEqual(entered, ["package.json"])
+  assert.deepEqual(completed, [])
+  if (action === "steer") {
+    agent.followUp(user(follow))
+    agent.steer(user(correction))
+    for (let i = 0; i < 2; i++) {
+      assert.deepEqual(agent.peekQueuedMessages().map(m => m.role === "user" && m.content), [correction])
+    }
+    assert.equal(agent.signal?.aborted, false)
+  }
+  if (action === "abort") agent.abort()
+  else io.emit("release")
+  await running
+  await agent.waitForIdle()
+  const history = agent.state.messages
+  const answers = history.flatMap(m => m.role === "assistant"
+    ? m.content.flatMap(b => b.type === "text" && b.text ? [b.text] : []) : [])
+  const results = history.filter(m => m.role === "toolResult")
+  if (action === "original") {
+    assert.deepEqual(seen, [[question], [question], [question]])
+    assert.deepEqual(completed, ["package.json", "tsconfig.json"])
+    assert.deepEqual(answers, ["^6.0.0\nES2022"])
+  } else if (action === "steer") {
+    assert.deepEqual(seen, [[question], [question, correction], [question, correction, follow]])
+    assert.deepEqual(completed, ["package.json"])
+    assert.deepEqual(answers, ["^6.0.0", "核对锁文件，再运行类型检查"])
+  } else {
+    assert.deepEqual(completed, [])
+    assert.deepEqual(entered, ["package.json"])
+    assert.deepEqual(results.map(r => [r.toolCallId, r.isError]), [["A", true]])
+  }
+  if (action !== "abort") {
+    assert.deepEqual(entered, completed)
+    assert.ok(results.every(r => !r.isError))
+  }
+  assert.equal(agent.hasQueuedMessages(), false)
+  assert.equal(agent.state.isStreaming, false)
+  assert.equal(io.listenerCount("release"), 0)
+  console.log(action, { entered, completed, answers })
+}
+
+for (const action of ["original", "steer", "abort"] as const) await run(action)
+```
+
+### 先只读工具和外层的几行代码
+
+1. `entered.push(path)` 是实际进入函数的证据。第 07 讲已经说明工具开始事件不足以证明这一点。
+2. 先调用 `once(io, "release", { signal })` 建立等待，再用 `ready.resolve()` 通知外层。若先通知、过一段异步操作才开始监听，就可能错过外层发出的唯一放行事件。
+3. 只有 A 会在这里暂停。正常组与调整组都要调用 `io.emit("release")`。取消组只发信号，Node 的 `once` 会拒绝等待并移除监听器。
+4. `completed.push(path)` 放在检查信号并成功取得样本之后。函数已经启动却没有完成读取，是这个实验刻意保留的一个中间状态。
+
+### 再读决定下一项工作的函数
+
+`decide` 不接收测试组名，不读 `agent` 的队列，也不访问外部记录 `entered`。第一次没有任何工具结果，它申请 A。第二次必须拿到 A 的正文，才有版本值。它随后检查最后一条用户输入。若看见修正，直接回答版本，否则请求 B。
+
+如果脚本写成 `if (action === "steer") return ...`，即使删掉 `agent.steer(...)`，模拟器仍知道自己该返回什么。这种测试最容易漏掉消息根本没有送达的问题。我们把试验条件留在外层，让决策仅由模型真正收到的消息决定。
+
+### 运行并看出三条路径的区别
+
+运行 `node 08-live.mts`。下面将控制台中的文件名缩写为 A、B。
+
+| 测试组 | 进入函数 | 交付正文 | 回答文本 |
+| --- | --- | --- | --- |
+| original | A、B | A、B | 两行，分别是 `^6.0.0`、`ES2022` |
+| steer | A | A | 第一条 `^6.0.0`，第二条“核对锁文件，再运行类型检查” |
+| abort | A | 无 | 没有普通文本回答，A 留下错误结果 |
+
+这一组只验证教学规则能否看见并执行调整。真实模型还可能误解、忽略或重新解释指令。若用户要求“严禁访问 B”，应用还需要在工具访问前落实明确的限制。
+
+**故障对照。** 把 `agent.steer(user(correction))` 改成 `agent.followUp(user(correction))`。首先失败的是预览断言，预览会得到更早放入后续队列的清单。要继续观测，先把 `f.setResponses` 的 `[1, 2, 3, 4]` 扩充为 `[1, 2, 3, 4, 5]`，因为将出现五次请求。然后把预览断言和 `steer` 分支的三个结果断言暂时改成打印。两次后续任务分别在第 4、第 5 次请求里出现。第 3 次请求已产生包含目标的完整报告，B 会重新出现在完成列表中。恢复原件后再做第 9 节的实验。
+
 ---
 
 # 8. 源码精读：输入和停止信号在哪里被处理？
 
-把第 6 节的 S 和 F 保留在纸上。下面用五个实际代码位置解释，为什么它们会影响不同请求，以及为什么停止操作需要另一条路径。各片段摘自 v1.12.0，保留了前后判断的关键部分。
+把第 6 节的 S 和 F 保留在纸上。下面用六个实际代码位置解释，为什么它们会影响不同请求，以及为什么停止操作需要另一条路径。各片段摘自 v1.12.0，保留了前后判断的关键部分。
 
 ## 8.1 阅读点一：连续预览两次，为什么没有消费掉消息？
 
@@ -2757,13 +4511,85 @@ if (signal?.aborted) {
 
 ---
 
+## 8.6 阅读点六：取消写入后，为什么还会出现一条新的用户消息？
+
+这个现象容易让用户误会任务仍在后台继续。先抓住一处区别。停止信号到达的时候，如果工具正在等待，等待会抛错。第 07 讲的执行器捕获异常，形成带 `isError` 的工具结果。提出调用的上一条助手消息本身仍然以 `toolUse` 结束。
+
+[agent-loop.ts · 267-287 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L267-L287)
+
+```typescript
+const executedToolBatch =
+    message.stopReason === "length"
+        ? await failToolCallsFromTruncatedMessage(toolCalls, emit)
+        : await executeToolCalls(currentContext, message, config, signal, emit);
+toolResults.push(...executedToolBatch.messages);
+hasMoreToolCalls = !executedToolBatch.terminate;
+```
+
+在这里，`hasMoreToolCalls` 由批次的 `terminate` 决定。工具结果里有错误，不会自动把该布尔值设成假。这一轮继续经过 `finishTurn` 和 `turn_end`。若没有即时结束决定，就会走到第 8.4 节里的 `getSteeringMessages`。
+
+假设用户已排入 S 和 F，并在等待中发出取消。工具报错后，S 可能被下一轮取到。沿 [第 219–225 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L219-L225) 看，待发消息先进入历史。再看模型调用。
+
+[agent-loop.ts · 397-417 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L397-L417)
+
+```typescript
+const response = await streamFunction(config.model, llmContext, {
+    ...config,
+    apiKey: resolvedApiKey,
+    identity: mergeClientIdentity(DEFAULT_AGENT_IDENTITY, config.identity),
+    signal,
+});
+```
+
+同一个已经取消的 `signal` 会传给流式函数。第 9 节使用的 [models.streamSimple](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/models.ts#L996-L1007) 还要完成请求准备，准备被拒绝时由 [lazyStream](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/api/lazy.ts#L80-L90) 根据该信号构造错误终态。接下来才能对照下面这条分支。
+
+[agent-loop.ts · 254-265 行](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L254-L265)
+
+```typescript
+if (message.stopReason === "error" || message.stopReason === "aborted") {
+    lastCompletedTurn = {
+        message,
+        toolResults: [],
+        context: currentContext,
+        newMessages,
+    };
+    await config.finishTurn?.(lastCompletedTurn, signal);
+    await emit({ type: "turn_end", message, toolResults: [] });
+    await emit({ type: "agent_end", messages: newMessages });
+    return;
+}
+```
+
+本次收到的助手消息以 `aborted` 结束。循环照常通知 `finishTurn`，忽略其返回决定，发出轮末和运行结束事件并直接返回。这里不会再取 F。第 9 节会在真实内核中验证一次具体结果。
+
+```text
+停止刚发出     S 等待，F 等待
+工具处理完     原轮有一条带错误的工具结果
+后续轮开始     S 已经进入历史，模型入口收到已取消信号
+收到取消终态   S 已消费，F 仍等待
+```
+
+### 观察重点
+
+可不可以在 UI 上写成“点击取消后，队列里的所有内容都不会进入对话”？
+
+不能。这里的 S 留在对话中，F 则留在队列中。反过来，若收到取消时模型本就在生成助手消息，响应可以直接命中上面的异常终态，根本没有这次工具轮末的取队列操作。区分这两条路径，才能解释同一个停止按钮为什么会留下不同的可见记录。
+
+---
+
 # 9. 动手实验
 
-## 实验一：精确定位队列生效的请求
+## 实验一：让队列决定下一次请求会多出哪些文字
 
-**难度** ★★☆☆☆　**预计时间** 20 分钟　**前置条件** 依照阶段开头配置本地实验目录，无需 API Key。
+**难度** ★★★☆☆　**预计时间** 20 分钟　**前置条件** 沿用本阶段实验目录，无需 API Key。
 
-新建 `08-queue.mts`。两条追加消息在同一个工具开始事件中入队。为了检验优先级，先放入 follow-up。把每次模型实际收到的用户消息记下来，忽略历史里其他角色。
+第 7 节用了一份会根据消息改变决定的模拟器。现在要把这个行为固定下来，以免不同数量的工具请求干扰队列测量。这里的后端只在第一轮调用工具，随后每次请求均给一条普通回答。
+
+### 第一步，写下你认为会出现的顺序
+
+输入顺序始终是“补清单”“只写一行”。在工具开始事件的同一个订阅回调里提交两条消息，保证它们在第一次轮末前都已排好。填五行预测。第一行分入两个不同队列，第二、三行都进入 steering，第四、五行都进入 follow-up。两组同队列输入分别尝试逐条和全取。
+
+新建 `08-queue.mts`。
 
 ```ts
 import assert from "node:assert/strict"
@@ -2773,99 +4599,110 @@ import {
   createModels, fauxProvider, fauxAssistantMessage, fauxToolCall, type UserMessage
 } from "@earendil-works/pi-ai"
 
-const f = fauxProvider()
-const models = createModels()
-models.setProvider(f.provider)
-const user = (content: string): UserMessage =>
-  ({ role: "user", content, timestamp: Date.now() })
-const seen: string[][] = []
-f.setResponses([
-  fauxAssistantMessage(fauxToolCall("read", {}), { stopReason: "toolUse" }),
-  fauxAssistantMessage("5.8.3"),
-  fauxAssistantMessage("升级清单已生成")
-])
-const agent = new Agent({
-  initialState: {
-    model: f.getModel(),
-    tools: [{
-      name: "read", label: "查版本", description: "读取预设版本",
-      parameters: obj({}),
-      async execute() {
-        return { content: [{ type: "text", text: "5.8.3" }], details: {} }
-      }
-    }]
-  },
-  streamFn: (m, c, o) => {
-    seen.push(c.messages.flatMap(item => {
-      if (item.role !== "user") return []
-      if (typeof item.content === "string") return [item.content]
-      return item.content.flatMap(b => b.type === "text" ? [b.text] : [])
-    }))
-    return models.streamSimple(m, c, o)
-  }
-})
-agent.subscribe(e => {
-  if (e.type !== "tool_execution_start") return
-  agent.followUp(user("补清单"))
-  agent.steer(user("只写一行"))
-})
-await agent.prompt("查版本")
-assert.deepEqual(seen, [
-  ["查版本"],
-  ["查版本", "只写一行"],
-  ["查版本", "只写一行", "补清单"]
-])
-assert.equal(agent.hasQueuedMessages(), false)
-console.log(seen)
+const user = (content: string): UserMessage => ({ role: "user", content, timestamp: Date.now() })
+async function observe(queue: "split" | "steer" | "follow", mode: "all" | "one-at-a-time") {
+  const f = fauxProvider()
+  const models = createModels()
+  models.setProvider(f.provider)
+  const seen: string[][] = []
+  f.setResponses([
+    fauxAssistantMessage(fauxToolCall("read", {}), { stopReason: "toolUse" }),
+    fauxAssistantMessage("^6.0.0"),
+    fauxAssistantMessage("回复 2"),
+    fauxAssistantMessage("回复 3")
+  ])
+  const agent = new Agent({
+    steeringMode: queue === "steer" ? mode : "one-at-a-time",
+    followUpMode: queue === "follow" ? mode : "one-at-a-time",
+    initialState: {
+      model: f.getModel(),
+      tools: [{
+        name: "read", label: "查版本", description: "读取预设版本",
+        parameters: obj({}),
+        async execute() {
+          return { content: [{ type: "text", text: "^6.0.0" }], details: {} }
+        }
+      }]
+    },
+    streamFn: (m, c, o) => {
+      seen.push(c.messages.flatMap(item => {
+        if (item.role !== "user") return []
+        if (typeof item.content === "string") return [item.content]
+        return item.content.flatMap(b => b.type === "text" ? [b.text] : [])
+      }))
+      return models.streamSimple(m, c, o)
+    }
+  })
+  agent.subscribe(e => {
+    if (e.type !== "tool_execution_start") return
+    if (queue === "steer") agent.steer(user("补清单"))
+    else agent.followUp(user("补清单"))
+    if (queue === "follow") agent.followUp(user("只写一行"))
+    else agent.steer(user("只写一行"))
+  })
+  await agent.prompt("查版本")
+  const added = seen.map((row, i) => row.slice(seen[i - 1]?.length ?? 0))
+  const pair = ["补清单", "只写一行"]
+  const groups = mode === "all" ? [pair] : pair.map(text => [text])
+  const expected = queue === "split" ? [["查版本"], ["只写一行"], ["补清单"]]
+    : queue === "steer" ? [["查版本"], ...groups] : [["查版本"], [], ...groups]
+  assert.deepEqual(added, expected)
+  assert.deepEqual(seen, expected.map((_, i) => expected.slice(0, i + 1).flat()))
+  assert.equal(agent.hasQueuedMessages(), false)
+  assert.equal(f.state.callCount, expected.length)
+  assert.equal(f.getPendingResponseCount(), 4 - expected.length)
+  console.log(queue, mode, JSON.stringify(added), "剩余", f.getPendingResponseCount())
+}
+
+await observe("split", "one-at-a-time")
+for (const queue of ["steer", "follow"] as const) {
+  await observe(queue, "one-at-a-time")
+  await observe(queue, "all")
+}
 ```
 
-运行 `node 08-queue.mts`。模型第二次请求同时具有工具结果和“只写一行”的新指令。第三次才接到“补清单”。把两次入队调用交换，确认请求顺序不变。再把两条都改成 `steer`，同时设置 `steeringMode: "all"`，预测请求总数和模拟响应剩余数量。
+### 第二步，解释空数组和剩下的回答
 
-## 检查测试究竟测量了什么
+运行 `node 08-queue.mts`。为了便于排版，令 Q 表示“查版本”，X 表示先提交的“补清单”，Y 表示后提交的“只写一行”。每一格记录这一轮相对于上一轮**新出现**的用户文字。
 
-`seen` 在模型请求的入口记录所有用户消息。对每个 `item`，先检查角色，再处理字符串和内容块数组两种形式。如果只接受字符串，用户最初调用 `agent.prompt("查版本")` 时形成的文本块就可能被漏掉。
+| 队列与模式 | 请求 1 | 请求 2 | 请求 3 | 请求 4 | 剩余响应 |
+| --- | --- | --- | --- | --- | ---: |
+| X→F，Y→S，逐条 | Q | Y | X | 无此请求 | 1 |
+| X、Y→S，逐条 | Q | X | Y | 无此请求 | 1 |
+| X、Y→S，全取 | Q | X、Y | 无此请求 | 无此请求 | 2 |
+| X、Y→F，逐条 | Q | `[]` | X | Y | 0 |
+| X、Y→F，全取 | Q | `[]` | X、Y | 无此请求 | 1 |
 
-第二次请求的用户消息序列仍然从“查版本”开始，这是累积的历史快照。它不能说明用户又问了一次。要查看新加入的内容，应该比较前一份与当前这一份快照，前提是没有压缩、历史重建或分支切换。
+最后两行的第二次请求存在，带着上一轮产生的工具结果。打印的是新增用户文字，因此显示为空数组。若误把它当成没有请求，剩余响应的断言就会少算一次消耗。
 
-最后的 `hasQueuedMessages()` 只能说明没有还在等待的输入，不能保证模型曾经见到每条消息。因此断言应分开检查“队列已空”和“提供了哪些输入”，防止实现错误地清空消息后，测试依然通过。
+在第一行里把两句入队代码的先后交换，X 仍进 F、Y 仍进 S。这行输出不变。在第二行里两条消息属于同一个队列，交换后会换成 Y 先到、X 后到。**跨队列比较检查点，同一队列比较进入顺序和消费模式。**
 
-## 变体实验 · 批量消费与逐条消费
+### 第三步，核对三处测量方法
 
-复制 `08-queue.mts`，只改订阅器中的两次调用，先保持默认队列配置。
+**为什么同时处理字符串和内容块？** `agent.prompt("查版本")` 可以生成文本块数组，而 `user("补清单")` 直接设置了字符串。只保留其中一种会让第一轮或追加文字消失。
 
-```ts
-agent.steer(user("补清单"))
-agent.steer(user("只写一行"))
-```
+**为什么保留 `seen` 又计算 `added`？** 对第一组，完整三行分别是 `[Q]`、`[Q,Y]` 和 `[Q,Y,X]`。按上一行长度截取后缀，就得到新增加的内容。这个计算假设前缀没有变化，所以还要重建并检查完整快照。第 11 讲遇到压缩和历史重建时，单纯取后缀就不再可靠。
 
-然后在 `new Agent({ ... })` 的顶层选项中显式设置 `steeringMode: "one-at-a-time"` 或 `steeringMode: "all"`。调整断言时，保留模型的三份回答脚本。
+**为什么检查剩余响应？** 队列被错误清空也会让 `hasQueuedMessages()` 为假。分别检查输入、调用次数和未使用的响应，才能识别提前结束或额外续转。本例每组预置四份响应，第一份请求工具，后面三份是普通文本。
 
-| 变体 | 第 1 次请求新增 | 第 2 次请求新增 | 第 3 次请求新增 | 剩余脚本 |
-| --- | --- | --- | --- | ---: |
-| 原始的两条不同队列 | 查版本 | 只写一行 | 补清单 | 0 |
-| 两条 steering，逐条消费 | 查版本 | 补清单 | 只写一行 | 0 |
-| 两条 steering，全部消费 | 查版本 | 补清单、只写一行 | 无此请求 | 1 |
+### 第四步，制造一次误操作
 
-在全取模式中，替换原来的 `seen` 断言为：
+只在 `queue === "follow"` 那组提交两条消息之后加上 `agent.clearFollowUpQueue()`。保留其他测试不变，先在 `added` 断言之前打印它。预测剩余脚本数和最先失败的检查。
 
-```ts
-assert.deepEqual(seen, [
-  ["查版本"],
-  ["查版本", "补清单", "只写一行"]
-])
-assert.equal(f.state.callCount, 2)
-assert.equal(f.getPendingResponseCount(), 1)
-```
+<details>
+<summary>参考答案与验收</summary>
 
-如果你在这里看到第二次回复仍然只有“5.8.3”，应该先检查测试后端。模拟器只按预置次序返回内容，并不阅读两条指令来重新组织答案。当前实验能验证消息调度，无法评价回答质量。
+两条后续任务都在第一次消费前被移除了。原问题和自然的工具结果请求仍在。实际新增文字为 `[["查版本"], []]`，剩下两份后端响应。先失败的是 `added` 的比较，而“队列为空”这个单独条件依然成立。恢复程序，能独立解释五行差异、指出两个 `[]` 的含义，再进入取消实验。
 
-**额外问题**　在工具开始回调的两次入队之后连续调用两次 `agent.peekQueuedMessages()`。如果得到相同内容，是否说明消息重复入队？回到 `PendingMessageQueue.peek` 和 `drain` 的源代码找答案。
+</details>
 
 ## 实验二：取消一项尚未提交的写入
 
 **难度** ★★★☆☆　**预计时间** 20 分钟　**前置条件** 依照阶段开头配置本地实验目录，无需 API Key。
 
-新建 `08-abort.mts`。本实验只修改内存计数器，故意在“准备”和“提交”之间安排一个可以观察的暂停点。使用 Promise 通知外层，避免在测试中猜测任务启动耗时。
+实验二保留一个尚未执行的后续任务和一条已排队的修正。在工具内部发出就绪通知之后立即取消，查看它们在第 8.6 节所述路径上去了哪里。只用内存计数器代表写入，不修改磁盘。
+
+新建 `08-abort.mts`。
 
 ```ts
 import assert from "node:assert/strict"
@@ -2883,6 +4720,7 @@ f.setResponses([
 ])
 const ready = Promise.withResolvers<void>()
 let writes = 0
+const calls: boolean[] = []
 const agent = new Agent({
   initialState: {
     model: f.getModel(),
@@ -2898,13 +4736,23 @@ const agent = new Agent({
       }
     }]
   },
-  streamFn: (m, c, o) => models.streamSimple(m, c, o)
+  streamFn(m, c, o) {
+    calls.push(Boolean(o?.signal?.aborted))
+    return models.streamSimple(m, c, o)
+  }
 })
 const running = agent.prompt("保存检查结果")
 await Promise.race([ready.promise, running.then(() => {
   throw new Error("未进入工具")
 })])
+agent.followUp({ role: "user", content: "尚未提交的清单", timestamp: Date.now() })
+agent.steer({ role: "user", content: "临时修改", timestamp: Date.now() })
+const preview = () => agent.peekQueuedMessages().map(m => m.role === "user" && m.content)
+const oldSignal = agent.signal!
+assert.deepEqual(preview(), ["临时修改"])
 agent.abort()
+assert.equal(oldSignal.aborted, true)
+assert.deepEqual(preview(), ["临时修改"])
 await running
 await agent.waitForIdle()
 assert.equal(writes, 0)
@@ -2912,16 +4760,29 @@ assert.equal(agent.state.isStreaming, false)
 assert.equal(agent.state.pendingToolCalls.size, 0)
 const record = agent.state.messages.find(m => m.role === "toolResult")
 assert.ok(record?.role === "toolResult" && record.toolCallId === "write-1" && record.isError)
+assert.ok(agent.state.messages.some(m => m.role === "user" && m.content === "临时修改"))
+const stopped = agent.state.messages.at(-1)
+assert.ok(stopped?.role === "assistant" && stopped.stopReason === "aborted")
+assert.deepEqual(preview(), ["尚未提交的清单"])
+assert.equal(agent.signal, undefined)
+assert.deepEqual(calls, [false, true])
+assert.equal(f.state.callCount, 1)
+const drafts = agent.peekQueuedMessages()
+agent.clearFollowUpQueue()
+assert.equal(agent.hasQueuedMessages(), false)
+assert.equal(drafts.length, 1)
 f.setResponses([fauxAssistantMessage("仍可运行")])
 await agent.prompt("检查状态")
 const last = agent.state.messages.at(-1)
 assert.ok(last?.role === "assistant" && last.stopReason === "stop")
-console.log("未提交写入，保留错误结果，下次运行成功")
+assert.equal(oldSignal.aborted, true)
+assert.deepEqual(calls, [false, true, false])
+console.log("未提交写入，保留错误结果和一份待发草稿，下次运行成功")
 ```
 
-运行 `node 08-abort.mts`。把 `writes++` 移到 `ready.resolve()` 前再运行。计数应当变成 1，即使外层随后取消也无法回到 0。这个变化表明取消只影响后续处理，要撤销已提交的修改，需要工具自己支持事务或补偿。真实系统还可能在提交成功、响应丢失的窗口遇到未知结果，重试前先核对外部状态。
+运行 `node 08-abort.mts`。再把 `writes++` 从原位置移到 `ready.resolve()` 前，先保留原断言。程序会在计数比较处报告实际值为 1，预期为 0。确认后把期望值改成 1，继续检查后面的历史和队列断言。最后恢复原件。即使外层随后取消，已经完成的写入也无法自动回到 0。这个变化表明取消只影响后续处理，要撤销已提交的修改，需要工具自己支持事务或补偿。真实系统还可能在提交成功、响应丢失的窗口遇到未知结果，重试前先核对外部状态。
 
-## 沿着取消信号逐步读代码
+### 沿着取消信号逐步读代码
 
 **第一步，启动但暂不等待完成。** `const running = agent.prompt(...)` 留下本次运行的 Promise。若此处直接 `await` 到结束，控制流程直到操作完成才会执行 `abort`。
 
@@ -2933,7 +4794,24 @@ console.log("未提交写入，保留错误结果，下次运行成功")
 
 **第五步，验证下一次运行。** 除了计数器为零，还要检查当前 Run 已清理、未完成 ID 集合为空、对应调用产生错误结果、下一次 `prompt` 能正常完成。这四个观察分别对应运行状态、工具状态、历史完整性和对象复用。
 
-## 故障分析：不同取消时点，恢复方式有什么不同？
+### 两次进入 streamFn，为什么只消耗一份响应？
+
+把 `calls`、`f.state.callCount` 和两份用户输入并排记录。在重启下一份任务之前暂停观察。
+
+| 时刻 | `calls` 中记录的已取消标志 | 模拟 Provider 接到的调用数 | 下一批可预览内容 |
+| --- | --- | ---: | --- |
+| 保存工具进入等待，两项均已排队 | `[false]` | 1 | 临时修改 |
+| 刚刚同步调用 `abort` | `[false]` | 1 | 临时修改 |
+| 运行清理完 | `[false,true]` | 1 | 尚未提交的清单 |
+| 保存草稿、清理 F 并完成新问题 | `[false,true,false]` | 2 | 空 |
+
+第一次 `streamFn` 用正常信号拿到保存调用。第二次出现时，已经把“临时修改”加入历史，信号也已经取消。在本实验的 `models.streamSimple` 路径中，这次尝试止于 Provider 实际处理之前，终态为 `aborted`。因此不能把 `streamFn` 的调用数直接当成后端接到请求的次数。自定义后端若无视信号，可能产生别的结果。
+
+`drafts` 只保留此刻能预览的那一项。本例已知 F 中仅有一个待发条目，才能先预览再清空 F。它仍然只存在内存里。若 F 可以有多条、进程也可能退出，应用需要在入队时管理完整的草稿表。
+
+**反例。** 删掉 `sleep` 的 `{ signal }` 选项，保留写入前的检查。执行完毕时计数仍为零，但调用者会等待约五秒。若再删除提交前的 `throwIfAborted()`，计数会升为一。这两处保护分别决定等待能否及时结束、提交前能否发现取消。
+
+### 故障分析：不同取消时点，恢复方式有什么不同？
 
 | 时点 | 已有证据 | 推荐处理 |
 | --- | --- | --- |
@@ -2951,7 +4829,7 @@ console.log("未提交写入，保留错误结果，下次运行成功")
 
 `peek` 只预览当前会取出的那几条，不消费消息。`drain` 先预览，再删除相应条目。多次预览不会导致多次入队。逐条模式对单次取出的数量施加限制。在一次较长的运行中，循环可以多次取队列。
 
-串行测试让第一项实际执行，后续两项获得取消错误。并行测试在准备期间收到取消，尚未开始的三项都获得取消结果。第一次信号检查负责排除已经取消的任务，第二次负责排除在异步等待钩子期间刚被取消的任务。对照 ID 可以看出，未执行的项仍有结果可用于维护历史完整性。
+串行测试中只有 `tool-1` 进入函数，得到 `interrupted`。`tool-2` 和 `tool-3` 均为 `Operation aborted`。并行测试中，`tool-1` 已经准备好，`tool-2` 的钩子中触发取消，`tool-3` 连钩子都没进入。三项都未运行，全部返回 `Operation aborted`。对照 [并发启动前的再次检查](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L622-L632)，可以看到为什么已经准备好的第一项仍不会执行。第一次信号检查负责排除已经取消的任务，第二次负责排除在异步等待钩子期间刚被取消的任务。对照 ID 可以看出，未执行的项仍有结果可用于维护历史完整性。
 
 </details>
 
@@ -2981,6 +4859,19 @@ console.log("未提交写入，保留错误结果，下次运行成功")
 4. 如果存在自动恢复，是否是另一轮任务重试了已经成功的写入？
 
 用一条时间线提交答案。至少标注用户动作、运行标识、工具调用 ID、实际提交时间、结束事件、下一次运行是否发生。缺少外部状态记录时，应明确保留“未知”，不能仅凭 `aborted` 推断文件未改变。
+
+## 10.5 如何把“发错队列”与“模型没照做”区分开？
+
+假设用户投诉“已经说了只报版本，助手还是去读取了配置”。用 `08-live.mts` 的输入和执行记录推断。
+
+| 收集到的证据 | 优先检查 |
+| --- | --- |
+| 第二次请求没有修正，第四次才出现 | 提交入口或抵达时刻，是否排到了 follow-up |
+| 第二次请求有修正，助手仍在该轮提出 B | 模型决策、指令冲突和执行前的权限规则 |
+| 第一轮就同时提出 A、B | 任务是否给下一轮留下可修改决定的机会 |
+| 只有界面声称查了 B，函数入口没记录 | 是否把工具开始卡片当成了真实操作 |
+
+先确定修正到达的是哪一轮，再定位哪一轮决定了 B。没有这两个时间点，往往会把一个已经完成的动作误判为模型忽略了后来的指令。
 
 ---
 
@@ -3042,6 +4933,15 @@ console.log("未提交写入，保留错误结果，下次运行成功")
 
 </details>
 
+**加一道恢复题。** 在 `08-abort.mts` 中，为什么不能先清空两条队列，再尝试从 `peekQueuedMessages()` 恢复 F？如果删掉清理 F 这一步，下一次普通问题靠什么让它重新出现？
+
+<details>
+<summary>参考推演</summary>
+
+清空操作丢掉的是尚未取出的项，之后预览不能重建它们。若未清 F 就直接提交下一个问题，新问题正常回答、没有其他工作时，外层还会尝试消费原来的 F。复现时要同时移除队列为空的断言、为新运行多提供一份模拟响应，并多预期一次未取消的模型调用。否则会先遇到断言或脚本耗尽，掩盖真正要验证的问题。
+
+</details>
+
 ## 12.4 开放思考题
 
 用户停止了一次保存操作。代理记录显示 `aborted`，远端没有返回确认。怎样设计恢复界面，避免操作被重复提交？
@@ -3052,6 +4952,20 @@ console.log("未提交写入，保留错误结果，下次运行成功")
 把当前运行终止和写入结果分别展示。标记写入“待核验”，用目标状态、服务端操作编号或幂等记录确认是否成功。未提交时可以重新发起，已提交时报告原结果并按需提供撤销机制，无法确认时保留未知状态，避免自动重试。已声明的调用要保留配对结果，不能删除一半历史来隐藏失败。
 
 </details>
+
+---
+
+## 第三阶段验收
+
+提交一份按 `Run → Turn → toolCallId` 分组的观察表。对照各讲实验填写，不必记录用户文件原文。
+
+| 场景 | 一项必须保留的证据 | 应能说明的问题 |
+| --- | --- | --- |
+| 普通两轮 | 第二次请求中的 `read-1` | 文件内容是否真的回填 |
+| 并发乱序 | 完成顺序和历史顺序 | A、B 是否正确配对 |
+| 输出截断 | 失败结果和函数入口计数 | 为什么有工具事件却没执行 |
+| 中途修改 | 三次请求的用户消息快照 | 哪一次开始能看到新要求 |
+| 用户取消 | 写入计数、错误结果与空闲状态 | 提交是否发生，能否启动下一项任务 |
 
 ---
 
@@ -3073,36 +4987,44 @@ console.log("未提交写入，保留错误结果，下次运行成功")
 | 10 | [取消与等待](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent.ts#L349-L366) | 区分发出停止信号和真正空闲 |
 | 11 | [两种批次的取消测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/test/agent-loop.test.ts#L1003-L1068) | 核对未执行项的错误结果和调用 ID |
 
+沿取消路径继续查阅 [模型入口](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L397-L417)、[请求准备与调用](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/models.ts#L996-L1007)、[准备失败时的终态](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/api/lazy.ts#L80-L90) 和 [异常轮末](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L254-L265)，分别对照 `08-abort.mts` 的入口计数、Provider 计数和最后一条助手消息。
+
 ---
 
 # 14. 本讲总结
 
-**第一，消息的到达顺序和被选中的顺序可能不同。** 调整当前任务和追加后续任务分属两条队列。同队列还要考虑逐条或批量选择。
+回到开头的问题。第一份清单已经开始读取，能否让助手不再去查配置？只要第二次读取尚未决定，修正就有机会在下一轮改变这个选择。
 
-**第二，输入只在明确的位置进入循环。** 观察用户事件、模型输入和最终文字，三者分别说明界面、运行时和模型做了什么。
+**第一，调整和追加分属两条队列。** 先提交的升级清单可以晚于后提交的范围修正进入请求。
 
-**第三，发出取消信号和工具真正停止之间有一段过程。** 运行时会在准备和执行路径传递信号，工具还需要配合可取消的等待操作和提交前检查。
+**第二，队列在检查点被消费。** 逐条和全取决定每次选多少，当前轮是否已经选好消息决定新输入能否赶上。
 
-**第四，取消不保证恢复外部状态。** 已经发生的写入需要核验，未知的结果应当保留为未知。未消费的消息要按用户意图单独处理。
+**第三，验证方向改变需要看实际操作。** 原任务和修正组都请求了三次模型，只有原任务进入了配置读取函数。
 
-## 第三阶段验收
+**第四，取消信号需要等待方和执行方配合。** 中断等待能及时返回，提交前再检查能避免继续写入。已经完成的操作仍需单独核验。
 
-提交一份按 `Run → Turn → toolCallId` 分组的观察表。对照各讲实验填写，不必记录用户文件原文。
-
-| 场景 | 一项必须保留的证据 | 应能说明的问题 |
-| --- | --- | --- |
-| 普通两轮 | 第二次请求中的 `read-1` | 文件内容是否真的回填 |
-| 并发乱序 | 完成顺序和历史顺序 | A、B 是否正确配对 |
-| 输出截断 | 失败结果和函数入口计数 | 为什么有工具事件却没执行 |
-| 中途修改 | 三次请求的用户消息快照 | 哪一次开始能看到新要求 |
-| 用户取消 | 写入计数、错误结果与空闲状态 | 提交是否发生，能否启动下一项任务 |
+**第五，停止后的历史和队列要分别检查。** 本次实验中，修正已经进入历史，后续需求仍可保存成待发草稿。
 
 ---
 
 # 15. 下一讲预告
 
-下一阶段会把视角从内存中的 Agent 扩大到完整应用。重新启动进程后，哪些记录应当恢复？哪些工具需要重新装配？应当用什么信息构造下一次模型请求？
+## 第 09 讲：AgentSession 与应用层编排
+
+到这里，我们已经能够自己创建 Agent、注册工具、追踪每一轮输入，并在运行时追加或取消任务。现在准备把这套逻辑交给一个命令行助手。
+
+如果用户进入项目目录，输入一句“帮我查 TypeScript 版本”，由谁决定读哪个项目、使用哪套模型和工具，又由谁告诉界面整次工作已经结束？
+
+| 学习内容 | 要解决的问题 |
+| --- | --- |
+| AgentSession | 哪些事情交给底层 Agent，哪些留给应用会话？ |
+| SDK 初始化 | 从当前目录到一个可执行的会话，需要做哪些准备？ |
+| 模型、工具与资源 | 谁为这个项目选择可用能力？ |
+| 输入与事件转发 | 消息怎样进入内核，进度和结束事件怎样回到界面？ |
+| CLI、SDK 和 RPC | 不同入口如何复用同一套运行时？ |
+
+下一讲将用 Pi SDK 构建一个独立的命令行编程助手，跟踪第一次项目提问从应用入口到会话收尾的完整过程。
 
 ---
 
-[上一节 · 第 04 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/02-models.md#lesson-04) · [总览](README.md) · [下一节 · 第 09 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/04-session.md#lesson-09)
+[上一讲 · 第 07 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/03-runtime.md#lesson-07) · [课程总览](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/README.md) · [下一讲 · 第 09 讲](https://github.com/ZheningLin/codex_cloud_repository/blob/main/agent/pi/04-session.md#lesson-09)
