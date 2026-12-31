@@ -5,35 +5,1031 @@
 四小时后，你将能沿着一条调用链定位 Pi 的主要模块，还能用一个不联网的程序证明工具结果确实进入了下一次模型请求。两讲都沿用同一份样例，先追踪已有系统，再动手搭建。
 
 <a id="lesson-01"></a>
-## 第 01 讲 · Pi 的设计哲学与总体架构
 
-> **Pi Agent 框架深度解析 · 从极简内核到可扩展 Agent**
-> 第一阶段 · [Pi v1.12.0](https://github.com/earendil-works/pi/tree/v1.12.0/packages) · ★★☆☆☆ · 120 分钟
+# 第 01 讲：Pi 的设计哲学与总体架构
 
-### 0. 本讲导读
+> **课程名称**：《Pi Agent 框架深度解析：从极简内核到可扩展 Agent》  
+> **课程阶段**：第一阶段 · 建立整体认知  
+> **源码版本**：[Pi v1.12.0](https://github.com/earendil-works/pi/tree/v1.12.0)  
+> **预计学习时间**：120 分钟  
+> **难度等级**：★★☆☆☆
 
-请读取当前项目的 `package.json`，告诉我这个项目使用了哪些依赖。远端模型怎样看见本地文件？我们先把大问题缩小到一项可以复核的事实。
+---
 
-#### 0.1 学习目标
+## 0. 本讲导读
 
-- [ ] 能画出能力声明、执行与证据回传的边界
-- [ ] 能用五个术语讲清一次执行
-- [ ] 能从事件排除三种假完成
+假设你打开终端，启动 Pi，输入这样一句话。
 
-#### 0.2 学习路线
+> 请读取当前项目的 package.json，告诉我这个项目使用了哪些依赖。
 
-| 分钟 | 任务 | 检查成果 |
-| --- | --- | --- |
-| 15 | 推演聊天和工具调用 | 一次调用的 ID |
-| 10 | 分析设计取舍 | 找到可替换组件 |
-| 25 | 阅读包与对象 | 画出职责图 |
-| 25 | 追踪一次请求 | 两张输入快照 |
-| 20 | 走读源码 | 标记六个断点 |
-| 25 | 实验与复盘 | 解释一次失败 |
+几秒后，Pi 给出了答案。
 
-> 请读取当前项目的 package.json，告诉我它声明的 TypeScript 版本。
+这个过程看起来非常简单，但如果让你自己实现这样的功能，你可能会遇到一系列问题。
 
-几秒后，助手给出 `5.8.3`。你怎么判断它真的看过文件？如果它说得恰好正确，有没有可能只是猜中了？先把下面这份数据当作本讲唯一的项目文件。假定内容没有被预先塞进模型请求，工具运行期间也不变。
+- 大模型为什么知道需要读取文件？
+- 大模型运行在远程服务器上，如何访问本地文件？
+- 谁负责执行文件读取操作？
+- 文件内容如何重新交给大模型？
+- 为什么用户只提问了一次，大模型却可能被调用多次？
+- 谁判断任务已经完成？
+- 关闭终端后，之前的对话为什么能够恢复？
+
+这些问题背后，正是 Agent 框架需要解决的核心工程问题。
+
+本讲将以这个简单的文件读取任务为主线，逐步拆解 Pi 的整体架构。
+
+### 0.1 学习目标
+
+完成本讲后，你应该能够：
+
+- [ ] 解释什么是 Agent Harness。
+- [ ] 理解 Pi 的极简设计哲学。
+- [ ] 描述 Pi 的核心模块及其职责边界。
+- [ ] 区分 Model、Agent、AgentSession 和 Tool。
+- [ ] 理解 Session、Run、Turn、Message、Event 的关系。
+- [ ] 独立画出一次工具调用的完整时序图。
+- [ ] 根据具体问题定位对应的源码模块。
+
+### 0.2 本讲学习路线
+
+| 环节 | 内容 | 时间 |
+|---|---|---:|
+| 第一部分 | 理解 Agent 的本质 | 15 min |
+| 第二部分 | Pi 的设计哲学 | 10 min |
+| 第三部分 | 总体架构与核心模块 | 25 min |
+| 第四部分 | 一次请求的完整生命周期 | 25 min |
+| 第五部分 | 核心源码阅读 | 20 min |
+| 第六部分 | 实验与思考 | 25 min |
+
+---
+
+# 1. 从 LLM 到 Agent
+
+在研究 Pi 之前，我们需要先理解一个问题。
+
+**为什么已经有了大语言模型，还需要 Agent 框架？**
+
+## 1.1 最简单的大模型应用
+
+一个普通的大模型应用可以简化为以下过程。
+
+```mermaid
+flowchart LR
+    A[用户输入] --> B[应用程序]
+    B --> C[大语言模型]
+    C --> D[模型输出]
+    D --> E[展示结果]
+```
+
+对应的 TypeScript 教学伪代码如下。
+
+```typescript
+async function chat(input: string) {
+    const response = await model.generate(input)
+
+    return response.text
+}
+```
+
+当用户询问：
+
+> 什么是 TypeScript？
+
+模型可以直接根据已有知识回答。
+
+但是，当用户询问：
+
+> 当前项目的 package.json 中，TypeScript 的版本是多少？
+
+情况发生了变化。
+
+模型缺少回答问题所需的外部信息。它不知道当前项目的实际文件内容，也没有天然获得本地文件系统的访问能力。
+
+我们需要给模型提供一种获取外部信息的机制。
+
+这就是工具调用。
+
+## 1.2 为模型提供工具
+
+假设应用程序向模型声明了一个工具。
+
+```typescript
+const readTool = {
+    name: "read",
+
+    description: "读取指定路径的文件内容",
+
+    parameters: {
+        type: "object",
+        properties: {
+            path: {
+                type: "string"
+            }
+        },
+        required: ["path"]
+    }
+}
+```
+
+模型接收到用户问题和工具描述后，可以返回一段结构化的工具调用请求。
+
+```json
+{
+  "type": "toolCall",
+  "id": "call_001",
+  "name": "read",
+  "arguments": {
+    "path": "package.json"
+  }
+}
+```
+
+注意，此时文件还没有被读取。
+
+模型只是表达了一个操作意图。
+
+真正访问文件系统的是运行在本地的程序。
+
+```typescript
+import { readFile } from "node:fs/promises"
+
+async function executeRead(path: string) {
+    return await readFile(path, "utf-8")
+}
+```
+
+运行时执行工具后，将结果重新交给模型。
+
+```json
+{
+  "role": "toolResult",
+  "toolCallId": "call_001",
+  "toolName": "read",
+  "content": [
+    {
+      "type": "text",
+      "text": "{\"dependencies\":{\"typescript\":\"5.8.3\"}}"
+    }
+  ],
+  "isError": false
+}
+```
+
+上面的数据结构经过简化，省略了时间戳等辅助字段。
+
+现在模型拥有了回答问题所需的真实信息。
+
+## 1.3 从工具调用发展到 Agent Loop
+
+如果模型读取 `package.json` 后发现，还需要查看 `tsconfig.json`，该怎么办？
+
+如果查看完配置文件后，又需要搜索源码呢？
+
+一个自然的解决方案是允许模型根据每次执行结果，继续决定下一步动作。
+
+```mermaid
+flowchart TD
+    A[接收用户任务] --> B[构建模型上下文]
+    B --> C[调用大模型]
+    C --> D{模型是否请求工具}
+    D -->|是| E[解析工具名称和参数]
+    E --> F[执行工具]
+    F --> G[将结果加入上下文]
+    G --> B
+    D -->|否| H[返回最终答案]
+```
+
+这就是最基础的 Agent Loop。
+
+可以用下面的教学伪代码表示。
+
+```typescript
+async function runAgent(input: string) {
+    const messages = [
+        { role: "user", content: input }
+    ]
+
+    for (let step = 0; step < 10; step++) {
+        const response = await model.generate({
+            messages,
+            tools
+        })
+
+        messages.push(response)
+
+        const calls = response.content.filter(
+            item => item.type === "toolCall"
+        )
+
+        if (calls.length === 0) {
+            return response
+        }
+
+        for (const call of calls) {
+            const result = await executeTool(call)
+
+            messages.push({
+                role: "toolResult",
+                toolCallId: call.id,
+                content: result
+            })
+        }
+    }
+
+    throw new Error("超过最大执行步数")
+}
+```
+
+这段代码省略了流式通信、参数验证、错误处理、消息队列和取消机制。最大步数也是教学示例中的保护措施。
+
+即使如此，它已经呈现了 Agent 的核心运行逻辑。
+
+### 1.4 Agent 的基本组成
+
+我们可以暂时用一个公式帮助理解。
+
+> **Agent = Model + Tools + Context + Control Loop + State**
+
+| 组成部分 | 作用 | 类比 |
+|---|---|---|
+| Model | 理解任务，生成下一步动作 | 决策者 |
+| Tools | 与外部环境交互 | 操作能力 |
+| Context | 提供当前决策所需的信息 | 工作资料 |
+| Control Loop | 协调模型请求与动作执行 | 调度机制 |
+| State | 记录运行状态与任务进度 | 工作记录 |
+
+其中，模型负责生成决策，运行时负责协调这些决策的执行。
+
+这也是我们理解 Pi 的起点。
+
+---
+
+# 2. 什么是 Agent Harness？
+
+## 2.1 Harness 的概念
+
+Pi 官方对自身的描述是：
+
+> Pi is a minimal, extensible agent harness that you can make your own.
+
+可以将 Agent Harness 理解为**支撑大模型持续执行任务的软件运行环境**。
+
+它需要解决大量模型调用之外的工程问题。
+
+例如：
+
+- 怎么组织模型输入？
+- 怎么注册工具？
+- 怎么执行模型请求的操作？
+- 怎么处理工具执行失败？
+- 怎么保存会话历史？
+- 怎么在上下文过长时进行压缩？
+- 怎么支持用户中途改变任务？
+- 怎么让开发者扩展 Agent 的能力？
+
+这些问题共同构成了 Agent Harness 的职责。
+
+```mermaid
+flowchart TB
+    U[用户与应用程序]
+
+    subgraph Harness["Agent Harness"]
+        A[任务管理]
+        B[上下文管理]
+        C[Agent Loop]
+        D[工具执行]
+        E[会话管理]
+        F[事件系统]
+    end
+
+    M[大语言模型]
+    ENV[文件系统 / 命令行 / 外部服务]
+
+    U --> A
+    A --> C
+    B <--> C
+    C <--> M
+    C --> D
+    D <--> ENV
+    D --> B
+    C --> E
+    C --> F
+    F --> U
+```
+
+## 2.2 模型与 Harness 的职责边界
+
+以修复一个程序错误为例。
+
+| 任务 | 主要负责方 |
+|---|---|
+| 理解用户描述的问题 | Model |
+| 判断需要阅读哪些文件 | Model |
+| 提供可用工具清单 | Harness |
+| 打开文件并读取内容 | Harness |
+| 分析代码中的错误 | Model |
+| 生成修改方案 | Model |
+| 校验工具调用参数 | Harness |
+| 将修改写入文件 | Harness |
+| 实际运行测试 | Harness |
+| 分析测试结果 | Model |
+| 维护任务状态 | Harness |
+| 保存会话历史 | Harness |
+
+实际系统中，两者会共同影响任务结果。
+
+例如，模型可能选择正确的工具，但 Harness 可能因为上下文截断而没有返回完整的文件内容，最终导致模型判断错误。
+
+因此，当 Agent 表现不符合预期时，我们需要具备区分以下问题的能力。
+
+1. 模型能力问题。
+2. 上下文组织问题。
+3. 工具实现问题。
+4. 调度机制问题。
+5. 状态管理问题。
+
+这也是学习 Agent 工程实现的价值所在。
+
+---
+
+# 3. Pi 的设计哲学
+
+理解 Pi 的架构，需要先理解开发者为什么这样组织系统。
+
+## 3.1 极简内核
+
+Pi 的核心设计选择之一，是尽可能保持 Agent 运行时的通用性。
+
+考虑以下两个应用场景。
+
+**场景 A：编程助手**
+
+需要以下工具：
+
+```text
+read
+write
+edit
+bash
+```
+
+**场景 B：数据分析助手**
+
+需要以下工具：
+
+```text
+query_database
+execute_python
+generate_chart
+export_report
+```
+
+虽然两个应用的业务能力不同，但它们都需要：
+
+- 调用模型。
+- 管理消息。
+- 执行工具。
+- 处理执行结果。
+- 控制任务循环。
+- 提供运行事件。
+
+这些能力可以抽象成一个通用的 Agent Core。
+
+```mermaid
+flowchart TD
+    A[编程助手] --> D[Agent Core]
+    B[数据分析助手] --> D
+    C[其他智能体应用] --> D
+
+    D --> E[模型抽象]
+    D --> F[工具接口]
+    D --> G[状态与事件]
+
+    A -.-> H[文件操作工具]
+    B -.-> I[数据分析工具]
+    C -.-> J[业务工具]
+```
+
+这意味着，同一套 Agent Core 可以支持不同类型的应用。
+
+## 3.2 通过组合构建 Agent
+
+假设我们要创建一个具备文件读取能力的 Agent。
+
+从概念上看，可以这样组织。
+
+```typescript
+const agent = new Agent({
+    initialState: {
+        model: selectedModel,
+        systemPrompt: systemPrompt,
+        tools: [
+            readTool,
+            searchTool
+        ],
+        messages: []
+    },
+
+    streamFn: modelStream
+})
+```
+
+这段代码展示了 Pi 中重要的设计思想。
+
+- 模型可以替换。
+- 工具可以替换。
+- 系统提示词可以调整。
+- 历史消息可以恢复。
+- 模型通信方式可以注入。
+
+Agent Core 通过稳定的接口协调这些组件。
+
+这种设计方式称为 **Composition，组合**。
+
+后面我们还将看到，Pi 的测试代码正是利用这些接口，将真实大模型替换为模拟模型，从而测试整个 Agent Loop。
+
+## 3.3 通过扩展提供额外能力
+
+很多功能并非所有用户都需要。
+
+例如：
+
+- Plan Mode。
+- Sub-Agent。
+- 特定的权限审批流程。
+- 企业内部代码规范检查。
+- 自定义命令。
+- 特定业务系统集成。
+
+Pi 允许开发者使用 Extension 机制实现这些功能。
+
+```text
+Pi Core
+    │
+    ├── Extension A：操作审批
+    ├── Extension B：任务规划
+    ├── Extension C：子 Agent
+    ├── Extension D：日志审计
+    └── Extension E：企业内部工具
+```
+
+这里需要特别理解，**扩展能力与核心能力的边界是一项架构设计决策**。
+
+将功能放进内核，能够提供统一行为，但会增加内核复杂度。
+
+将功能放进扩展，能够提升灵活性，同时也需要处理扩展兼容性、生命周期、权限和错误隔离等问题。
+
+Pi 的设计值得研究的地方，就在于它如何通过一套相对精简的运行机制，支撑丰富的上层功能。
+
+## 3.4 事件驱动
+
+Agent 的工作过程可能持续几秒，也可能持续几分钟。
+
+如果接口只能返回最终结果，用户很难知道当前发生了什么。
+
+Pi 使用事件向外部暴露执行过程。
+
+例如：
+
+```text
+agent_start
+turn_start
+message_start
+message_update
+message_end
+tool_execution_start
+tool_execution_end
+turn_end
+agent_end
+```
+
+上层应用可以订阅这些事件，分别用于：
+
+- 实时显示模型输出。
+- 展示工具执行状态。
+- 记录运行日志。
+- 更新应用界面。
+- 统计模型使用量。
+- 触发扩展逻辑。
+
+这样，Agent 的执行逻辑与界面展示逻辑就可以相对独立地演进。
+
+---
+
+# 4. Pi 的总体工程架构
+
+## 4.1 Monorepo 工程组织
+
+Pi 采用 Monorepo 的工程组织方式，将多个相互关联的 TypeScript Package 放在同一个代码仓库中维护。
+
+源码地址：
+
+[https://github.com/earendil-works/pi](https://github.com/earendil-works/pi)
+
+本课程重点关注以下目录。
+
+```text
+pi/
+├── packages/
+│   │
+│   ├── ai/
+│   │   └── src/
+│   │       ├── types.ts
+│   │       ├── models.ts
+│   │       ├── api/
+│   │       ├── providers/
+│   │       └── utils/
+│   │
+│   ├── agent/
+│   │   └── src/
+│   │       ├── agent.ts
+│   │       ├── agent-loop.ts
+│   │       ├── types.ts
+│   │       └── stream-fn.ts
+│   │
+│   ├── coding-agent/
+│   │   └── src/
+│   │       ├── core/
+│   │       │   ├── sdk.ts
+│   │       │   ├── agent-session.ts
+│   │       │   ├── session-manager.ts
+│   │       │   ├── system-prompt.ts
+│   │       │   ├── tools/
+│   │       │   ├── extensions/
+│   │       │   └── compaction/
+│   │       └── modes/
+│   │           ├── interactive/
+│   │           ├── print-mode.ts
+│   │           └── rpc/
+│   │
+│   └── tui/
+│       └── src/
+│           ├── tui.ts
+│           ├── components/
+│           └── ...
+│
+├── package.json
+└── README.md
+```
+
+以上是经过筛选的目录结构。仓库还包含其他配套 Package，本讲暂不展开。
+
+## 4.2 核心模块关系
+
+```mermaid
+flowchart TB
+    subgraph Interface["交互与接入层"]
+        CLI[Interactive CLI]
+        JSON[Print / JSON]
+        RPC[RPC]
+        SDK[TypeScript SDK]
+    end
+
+    subgraph Coding["应用层 · pi-coding-agent"]
+        AS[AgentSession]
+        SM[SessionManager]
+        CM[Compaction]
+        EX[Extensions]
+        TL[Built-in Tools]
+    end
+
+    subgraph Core["运行时层 · pi-agent-core"]
+        AG[Agent]
+        LOOP[Agent Loop]
+        STATE[Agent State]
+        EVENT[Agent Events]
+    end
+
+    subgraph AI["模型层 · pi-ai"]
+        MODEL[Model]
+        STREAM[Streaming API]
+        PROVIDER[Provider Adapter]
+    end
+
+    TUI[pi-tui]
+    LLM[大语言模型服务]
+    OS[操作系统与文件系统]
+
+    CLI --> TUI
+    CLI --> AS
+    JSON --> AS
+    RPC --> AS
+    SDK --> AS
+
+    AS --> SM
+    AS --> CM
+    AS --> EX
+    AS --> AG
+    AS --> TL
+
+    AG --> LOOP
+    AG --> STATE
+    LOOP --> EVENT
+
+    LOOP --> STREAM
+    STREAM --> MODEL
+    STREAM --> PROVIDER
+    PROVIDER --> LLM
+
+    LOOP -->|通过工具接口调用| TL
+    TL --> OS
+
+    EVENT -.-> AS
+```
+
+这张图描述的是主要运行时协作关系，包含接口调用、组件组合与事件传递。
+
+接下来逐个理解这些模块。
+
+---
+
+## 4.3 pi-ai：模型访问层
+
+**核心职责：为不同的大语言模型提供统一的调用方式。**
+
+源码目录：
+
+[packages/ai/src](https://github.com/earendil-works/pi/tree/v1.12.0/packages/ai/src)
+
+不同模型提供商的接口存在很多差异。
+
+例如：
+
+| 差异 | 具体表现 |
+|---|---|
+| 请求格式 | 消息结构、参数名称不同 |
+| 模型能力 | 图片、工具调用、推理能力不同 |
+| 流式协议 | 增量事件格式不同 |
+| 工具调用 | 参数和结果格式不同 |
+| Token 统计 | 使用量字段不同 |
+| 错误处理 | 错误码和重试规则不同 |
+
+如果这些差异直接进入 Agent Loop，主循环中就会出现大量针对具体模型的判断。
+
+```typescript
+if (provider === "openai") {
+    // 处理 OpenAI 格式
+}
+
+if (provider === "anthropic") {
+    // 处理 Anthropic 格式
+}
+
+if (provider === "google") {
+    // 处理 Google 格式
+}
+```
+
+随着模型提供商不断增加，维护成本也会随之上升。
+
+Pi 将这些差异尽可能封装在 `pi-ai` 层。
+
+```mermaid
+flowchart TD
+    A[Agent Core] --> B[统一模型调用接口]
+    B --> C[OpenAI Adapter]
+    B --> D[Anthropic Adapter]
+    B --> E[Google Adapter]
+    B --> F[其他 Provider]
+```
+
+Agent Core 可以面向统一的数据类型和事件接口编程。
+
+本阶段先记住三个核心概念。
+
+| 概念 | 含义 |
+|---|---|
+| Model | 描述模型身份、能力与调用配置 |
+| Message | 模型通信使用的消息结构 |
+| Stream | 持续返回模型响应事件的接口 |
+
+**设计价值**
+
+当我们替换模型时，Agent 的任务循环、工具执行和会话管理通常可以继续复用。
+
+---
+
+## 4.4 pi-agent-core：Agent 运行时内核
+
+**核心职责：协调模型、消息、状态和工具之间的交互。**
+
+源码目录：
+
+[packages/agent/src](https://github.com/earendil-works/pi/tree/v1.12.0/packages/agent/src)
+
+这是整个系列中最值得深入阅读的模块。
+
+重点关注三个文件。
+
+| 文件 | 职责 |
+|---|---|
+| [agent.ts](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent.ts) | Agent 对象、状态管理、消息队列、生命周期 |
+| [agent-loop.ts](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts) | 模型请求、工具执行、循环调度 |
+| [types.ts](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/types.ts) | 核心接口、消息类型、事件定义 |
+
+这里存在一个非常重要的设计区分。
+
+### Agent 与 Agent Loop 的区别
+
+`Agent` 是一个有状态的对象。
+
+它需要知道：
+
+- 当前使用哪个模型。
+- 当前存在哪些消息。
+- 当前有哪些工具。
+- 是否正在运行。
+- 是否存在等待执行的消息。
+- 谁订阅了运行事件。
+
+`Agent Loop` 则负责执行具体的运行过程。
+
+它关心：
+
+- 下一次模型请求应该什么时候发出。
+- 是否出现了工具调用。
+- 工具结果如何加入上下文。
+- 是否需要继续执行下一轮。
+- 什么时候结束。
+
+可以将它们的关系理解为：
+
+```text
+Agent
+│
+├── 持有运行状态
+├── 管理消息队列
+├── 管理事件订阅
+├── 提供对外操作接口
+│
+└── 启动 Agent Loop
+        │
+        ├── 请求模型
+        ├── 执行工具
+        ├── 回填结果
+        └── 决定是否继续
+```
+
+这种设计使开发者既可以通过高级的 `Agent` 对象运行任务，也可以直接调用底层循环接口，构建自己的调度方式。
+
+---
+
+## 4.5 pi-coding-agent：编程智能体应用层
+
+**核心职责：将通用 Agent Core 组装成一个完整的编程助手。**
+
+源码目录：
+
+[packages/coding-agent/src/core](https://github.com/earendil-works/pi/tree/v1.12.0/packages/coding-agent/src/core)
+
+这个模块包含大量面向实际使用场景的工程实现。
+
+### 核心组件
+
+| 组件 | 文件或目录 | 功能 |
+|---|---|---|
+| AgentSession | `agent-session.ts` | 管理完整的智能体会话 |
+| SessionManager | `session-manager.ts` | 保存与恢复会话树 |
+| SDK | `sdk.ts` | 创建并组装智能体 |
+| Tools | `tools/` | 提供文件操作与命令执行 |
+| Compaction | `compaction/` | 上下文压缩 |
+| Extensions | `extensions/` | 扩展运行机制 |
+| Skills | `skills.ts` | 技能发现与加载 |
+| System Prompt | `system-prompt.ts` | 系统提示词构建 |
+| ResourceLoader | `resource-loader.ts` | 加载项目资源与配置 |
+
+其中，最核心的对象是 `AgentSession`。
+
+### 为什么已经有 Agent，还需要 AgentSession？
+
+假设一个 Agent 已经能够正常调用模型和执行工具。
+
+现在产品提出了新的需求：
+
+- 启动时自动读取项目配置。
+- 支持恢复昨天的历史会话。
+- 用户输入 `/compact` 时执行压缩。
+- 自动加载项目中的技能。
+- 允许扩展拦截工具调用。
+- 模型请求失败后进行自动恢复。
+
+这些需求中，有相当一部分属于应用层的会话管理与业务编排。
+
+如果全部放入 Agent Core，通用内核会逐渐与具体产品绑定。
+
+Pi 使用 `AgentSession` 承担这些上层职责。
+
+```mermaid
+flowchart TD
+    A[AgentSession] --> B[Agent]
+    A --> C[SessionManager]
+    A --> D[Extension Runtime]
+    A --> E[Context Compaction]
+    A --> F[Resource Loader]
+
+    B --> G[Agent Loop]
+    G --> H[Model]
+    G --> I[Tools]
+```
+
+后续课程需要始终注意这个边界。
+
+**Agent Core 管理通用执行机制，AgentSession 管理具体应用会话。**
+
+---
+
+## 4.6 pi-tui：终端交互框架
+
+**核心职责：在终端中构建交互式用户界面。**
+
+源码目录：
+
+[packages/tui/src](https://github.com/earendil-works/pi/tree/v1.12.0/packages/tui/src)
+
+一个成熟的终端智能体需要支持：
+
+- 多行文本输入。
+- 文件自动补全。
+- Markdown 渲染。
+- 流式输出。
+- 工具执行状态。
+- 快捷键。
+- 屏幕局部刷新。
+- 用户交互组件。
+
+这些能力本身就构成了一个独立的工程领域。
+
+Pi 将终端 UI 抽离为独立 Package，使其能够与 Agent 运行时分开演进。
+
+这也解释了为什么 Pi 可以提供多种使用方式。
+
+| 使用方式 | 适用场景 |
+|---|---|
+| Interactive | 在终端中进行交互式编程 |
+| Print | 执行一次任务并输出最终结果 |
+| JSON | 输出结构化事件，方便程序处理 |
+| RPC | 由其他进程控制 Pi |
+| SDK | 在 TypeScript 应用中直接嵌入 Pi |
+
+这些入口共享主要的 Agent 和会话机制。
+
+即使完全不使用终端 UI，我们仍可以通过 SDK 构建自己的智能体应用。
+
+---
+
+# 5. 理解 Pi 的五个核心概念
+
+这是本讲最重要的基础知识之一。
+
+如果没有准确理解这五个概念，后续阅读源码时很容易混淆不同层级的执行过程。
+
+## 5.1 Session：会话
+
+Session 表示一次可以持续进行、保存和恢复的对话。
+
+例如：
+
+```text
+Session A
+│
+├── 用户：这个项目使用了什么框架？
+├── Agent：分析项目依赖……
+│
+├── 用户：帮我增加一个接口。
+├── Agent：读取文件并修改代码……
+│
+└── 用户：运行测试。
+    └── Agent：执行测试并分析结果……
+```
+
+一个 Session 可以包含多次用户交互。
+
+Pi 使用 JSONL 文件保存持久化会话，并通过树形结构管理历史分支。
+
+## 5.2 Run：一次 Agent 运行
+
+Run 表示 Agent Core 从开始执行到本次底层执行结束的过程。
+
+通常可以通过以下两个事件识别。
+
+```text
+agent_start
+    ...
+agent_end
+```
+
+在普通情况下，用户提交一次任务会触发一次底层 Run。
+
+如果应用层发生自动重试、上下文恢复或其他继续执行逻辑，一次用户请求也可能触发多个底层 Run。
+
+## 5.3 Turn：一次模型响应及其工具执行
+
+这是 Pi 中一个非常值得注意的定义。
+
+在 Pi 中，一次 Turn 包含：
+
+- 一次助手响应。
+- 该响应产生的工具调用。
+- 对应的工具执行结果。
+
+例如，用户要求读取文件。
+
+```text
+Turn 1
+    模型请求读取 package.json
+    工具执行读取操作
+    工具返回文件内容
+
+Turn 2
+    模型根据文件内容回答问题
+```
+
+因此，一个用户问题完全可能对应多个 Turn。
+
+一次 Turn 也可以包含多个工具调用。
+
+## 5.4 Message：消息
+
+Message 是参与对话和模型上下文构建的数据单元。
+
+本讲先关注三种常见角色。
+
+| Role | 含义 |
+|---|---|
+| `user` | 用户输入 |
+| `assistant` | 模型生成的内容，包括工具调用 |
+| `toolResult` | 工具执行结果 |
+
+Pi 还支持系统消息及应用层自定义消息等类型，后续课程再详细分析。
+
+## 5.5 Event：事件
+
+Event 用于描述运行过程中发生的事情。
+
+例如：
+
+```text
+message_start
+message_update
+message_end
+tool_execution_start
+tool_execution_end
+```
+
+Message 与 Event 的关系可以通过流式输出理解。
+
+假设模型最终输出：
+
+```text
+Hello World
+```
+
+界面可能依次收到：
+
+```text
+message_start
+message_update    "Hello"
+message_update    " World"
+message_end       "Hello World"
+```
+
+这里对应一条完成的助手消息，以及多个描述消息生成过程的事件。
+
+### 五个概念的层次关系
+
+```text
+Session
+│
+├── Run 1
+│   │
+│   ├── Turn 1
+│   │   ├── User Message
+│   │   ├── Assistant Message（请求工具）
+│   │   └── ToolResult Message
+│   │
+│   └── Turn 2
+│       └── Assistant Message（最终回答）
+│
+└── Run 2
+    │
+    └── Turn 1
+        ├── User Message
+        └── Assistant Message
+
+Event 描述上述各阶段的运行过程
+```
+
+这是一条正常执行路径的概念示意。实际会话可能包含额外的系统消息、扩展消息和恢复过程。
+
+---
+
+# 6. 一次用户请求的完整生命周期
+
+现在回到本讲开头的问题。
+
+> 请读取当前项目的 package.json，告诉我 TypeScript 的版本。
+
+为了便于分析，我们假设项目文件内容如下。
 
 ```json
 {
@@ -45,626 +1041,1245 @@
 }
 ```
 
-这里特意问“声明的版本”。如果值是 `^5.8.3`，仅凭这份文件就无法知道包管理器实际安装了哪个版本。**任务要什么证据，决定 Agent 需要获取哪些信息。**
+我们假设本次任务使用一次工具调用完成，没有额外重试和扩展干预。
 
-读完本讲，试着合上页面回答四个问题。
-
-- 谁知道模型能用哪些工具，谁真正有权读文件？
-- 用户只输入一次，为什么可能有两次模型响应？
-- 如何把模型提出的调用、工具返回的结果和界面上的执行记录对应起来？
-- 怎么区分“一条消息结束”“本轮结束”和“会话不再自动继续”？
-
-#### 0.3 验收标准
-
-| 学完能做什么 | 用什么验收 |
-| --- | --- |
-| 分清模型、工具和 Harness 的职责 | 把“决定读文件”和“真正读文件”分配给正确一方 |
-| 读懂四个核心包的边界 | 为协议、状态、会话、终端四类问题各找到源码入口 |
-| 解释 Session、Run、Turn、Message、Event | 对一次双工具任务正确计数 |
-| 从源码追踪一次工具调用 | 画出首次请求、工具结果和第二次请求，标注对应 ID |
-| 使用事件判断完成与失败 | 从记录中找出最终消息、调用结果和会话终态 |
-
-必修部分只需要能阅读 GitHub 代码。对 TypeScript 不熟时，先认识三个符号。`await` 表示等待异步结果，`x?.y` 表示前项存在时才读取属性，`type` 描述值的形状。
-
-### 1. 从 LLM 到 Agent
-
-普通聊天程序可能只有这样一条路径。用户发消息，应用请求模型，模型生成回答，应用展示文本。询问 TypeScript 的用途时，这条路径通常已经够用。询问本地文件内容时，远端模型缺少一份关键材料。
-
-一种办法是每次请求都附上所有文件。试想仓库有 8000 个文件，用户只问一个依赖版本。除了传输和上下文成本，这还可能让模型看到与任务无关的私密内容。另一种做法是让模型按需请求信息。
-
-应用提供一份工具说明，告诉模型 `read` 的用途和参数。模型在助手消息里生成一个结构化的内容块。以下只保留和本讲有关的字段。
-
-```json
-{
-  "type": "toolCall",
-  "id": "call_001",
-  "name": "read",
-  "arguments": { "path": "package.json" }
-}
-```
-
-到这一步，文件仍可能从未被打开。真正执行读取的是持有工具实现的进程。它要识别工具、校验参数、调用操作系统，再把结果转换为消息。模型根据新消息选择回答问题或请求更多资料。
-
-```mermaid
-flowchart LR
-    U[用户任务] --> C[组装上下文]
-    C --> L[调用模型]
-    L --> D{完整响应里有工具调用吗}
-    D -->|有| X[校验并执行工具]
-    X --> R[按调用 ID 记录结果]
-    R --> C
-    D -->|无且没有后续工作| A[交付回答]
-```
-
-#### 1.1 用代码找出新增的职责
-
-先用教学伪代码把边界画出来。`model.generate` 是这里假想的接口，第 02 讲会给出可直接运行的原型。
-
-```ts
-async function chat(prompt: string) {
-  const response = await model.generate({ messages: [{ role: "user", content: prompt }] })
-  return response.text
-}
-```
-
-这一段代码只发起一次请求。如果模型收到了“读取 package.json”的问题，而请求里只有用户文本，模型还缺少本地文件事实。给它增加工具定义时，定义与执行要分别准备。
-
-```ts
-const readDefinition = {
-  name: "read",
-  description: "读取指定路径的文本文件",
-  parameters: {
-    type: "object",
-    properties: { path: { type: "string" } },
-    required: ["path"]
-  }
-}
-
-// 本地教学执行器，只允许本课这一份样例。
-async function readFixture(path: string) {
-  if (path !== "package.json") throw Error("本课只开放样例文件")
-  return await readFile(path, "utf8")
-}
-```
-
-`parameters` 告诉模型该生成什么形状的参数。运行时仍需检查收到的值。例如 `{"path":42}` 不符合约定。即使路径类型正确，是否允许读取也要由宿主判断。`readFixture` 仅示意受控样例的执行位置，Pi 的真实 `read` 会解析路径、处理可选偏移和输出上限。
-
-再把单次调用扩展成循环。注意代码中有两次不同的 `push`。保存助手调用有利于保留原始意图，保存结果才让决策能使用刚拿到的信息。
-
-```ts
-async function runTask(input: string) {
-  const messages = [{ role: "user", content: input }]
-  for (let turn = 0; turn < 4; turn++) {
-    const response = await model.generate({ messages, tools: [readDefinition] })
-    messages.push(response)
-    const calls = response.content.filter(item => item.type === "toolCall")
-    if (calls.length === 0) return response
-    for (const call of calls) {
-      const result = await dispatch(call) // 查找工具、验证参数、执行并封装结果
-      messages.push(result)
-    }
-  }
-  throw Error("教学原型达到轮次上限")
-}
-```
-
-试着把这三段代码放到刚才的流程图。对“TypeScript 是什么”，`chat` 可以返回文本。对“当前项目声明了哪个版本”，第一次助手响应可以只是计划读取。工具真正返回文件后，第二次请求才具备回答的条件。若模型还要求查看锁文件，循环可以继续。真实 Pi 还要考虑取消、错误、队列和显式继续。这里的四轮上限仅用于教学。
-
-这条循环是最简的 **Agent Loop**。它只画了正常路径。参数错误、取消、队列中仍有新输入时，下一步可能不同。
-
-#### 1.2 给循环做一次拆解
-
-| 要素 | 把它想成 | 在读文件例子中 | 拿掉它的后果 |
-| --- | --- | --- | --- |
-| Model | 做判断的人 | 选择 read，解释版本 | 无人根据观察决定下一步 |
-| Tools | 可以操作的仪器 | 读取文件 | 只有计划，没有新数据 |
-| Context | 桌面上的材料 | 本次发送的消息和工具定义 | 结果已保存也可能没被看到 |
-| Control Loop | 工作步骤 | 判断是否还有调用 | 返回调用时程序就停了 |
-| State | 工作记录 | 历史、执行中标记、队列 | 很难区分正在做和已经做完 |
-
-容易混淆的是表中的上下文与状态。设想用户等待读取时又输入一句“只看生产依赖”。这句话可以已经排队，却还没出现在正在进行的模型请求中。状态描述此刻系统掌握什么，上下文描述某次决策实际看到了什么。
-
-### 2. 什么是 Agent Harness？
-
-```mermaid
-flowchart LR
-    U[用户] --> S[会话]
-    subgraph H[Harness]
-      S --> L[控制循环]
-      L --> T[受控工具]
-      T --> L
-      L --> R[记录与事件]
-      R --> S
-    end
-    L -->|构造请求| M[模型]
-    M -->|文本或调用| L
-```
-
-Pi 将自己定位为 *a minimal, extensible agent harness*。这里的 **Harness** 指支撑模型持续工作的软件运行环境。假如上图只剩模型方框，谁保存上一步的文件内容？谁保证一个无效参数不会直接传给文件系统？谁告诉界面任务已结束？这些职责由运行环境中的不同组件承担。
-
-| 工作 | 主要决策或执行方 | 能观察到的证据 |
-| --- | --- | --- |
-| 判断是否缺少文件内容 | 模型 | 助手消息中的 `toolCall` |
-| 决定提供哪些能力 | 应用配置与扩展 | 当次请求可见的工具定义 |
-| 找到匹配工具并准备参数 | Agent Core | 调用名称、参数或校验错误 |
-| 读出真实数据 | 工具与操作系统 | 工具返回内容、错误和耗时 |
-| 根据证据回答 | 模型 | 下一条助手消息 |
-| 协调上述步骤 | 运行时和会话层 | 消息历史、轮次与会话事件 |
-
-**诊断练习。** 同样是“回答了错误的版本”，可以有三个修复位置。请求里没有 read，先查工具配置。请求有 read、模型也调用了它，但结果没进下一次请求，先查执行和历史转换。结果完整且位置正确，模型把 React 的值当成 TypeScript，再检查字段解释与输出。比较三次记录时保持项目、问题和文件内容一致，才能排除输入变化。
-
-### 3. 极简内核具体省掉了什么
-
-想象你要把编程助手改成报表助手。`read`、`edit` 可以换成 `query_sales`、`plot`，而“请求模型、取出工具调用、等待结果、再次请求”的流程几乎不变。把不变部分放进通用内核，是理解 Pi 分层的第一步。
-
-**组合。** 应用将模型、初始历史、可用工具、通信函数交给 Agent。测试时可以只替换通信函数，仍运行真实的工具调度逻辑。代价是每个实现都必须遵守相同的数据和事件约定。
-
-**扩展。** 计划模式、任务委派或团队审批规则的细节取决于应用。Pi 提供扩展接口，让上层选择如何实现。扩展在 Pi 进程中运行，安装前要审查代码。项目资源信任判断、给模型选择工具和操作系统隔离，是三种不同的控制手段。只暴露 `read` 仍可能读到进程有权访问的其他文件。详见[运行安全说明](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/security.md)。
-
-**事件。** 假设一个工具执行 30 秒。界面要显示进度，日志需要耗时，测试关心完成顺序。若把三者都写进读取函数，它很快会依赖终端、日志服务和测试框架。由运行时发出事件，消费者各自处理，同一段逻辑就能供多种入口复用。代价是消费者必须弄清事件何时发生、哪些字段才是最终值。
-
-#### 3.1 设计取舍落在哪些接口
-
-**换工具。** 同一个 `Agent` 可以在一个实例中配置 `read`、`edit`，在另一个实例中配置 `query_sales`。运行时搜索名字并调用 `execute`。业务工具定义自己的 schema、失败条件、结果大小和授权逻辑。这样报表需求不会把数据库连接细节塞进循环。
-
-**换模型。** 配置中的 `streamFn` 规定了从模型描述、请求上下文和选项到事件流的边界。测试可以换成返回预设事件的函数。它仍需遵守结束信号、错误结果和消息格式。若模拟流悄悄省略终态，运行时的行为会与真实 Provider 不同。
-
-**加审批。** 在编程助手里，团队可以用扩展处理写入前确认。用一句 system prompt 要求“先问用户”，只能影响模型行为。要确保拒绝后不调用执行器，需要在运行时分发前加策略并用调用次数验证。操作系统隔离进一步限制工具进程实际可访问的资源。第 10、13 讲将分别在工具和扩展层验证这条边界。
-
-**做第二种界面。** 终端想高频刷新，审计希望记录完整调用，CI 希望断言最后的结果。它们都可以消费生命周期事件，但应按各自需要选择事件。渲染组件可以合并帧，审计不能因此丢掉一次工具结束。
-
-### 4. 打开 Monorepo，找到四个核心包
-
-Monorepo 将多个可独立使用或发布的包放在同一个仓库中。目录名和发布名有时不同，例如 `packages/agent` 对应 `@earendil-works/pi-agent-core`。先用四个问题记住主要边界。
-
-| 你要查什么 | 包与源码 | 先读哪里 |
-| --- | --- | --- |
-| 不同供应商怎样返回统一消息 | [pi-ai](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/README.md) | `ai/src/types.ts`、`api/`、`providers/` |
-| 为什么执行工具后还会再请求模型 | [pi-agent-core](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts) | `agent.ts`、`agent-loop.ts`、`types.ts` |
-| 如何把一次对话恢复成可运行的编程助手 | [pi-coding-agent](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/sdk.ts) | `agent-session.ts`、`session-manager.ts`、`tools/` |
-| 长回答如何在终端局部刷新 | [pi-tui](https://github.com/earendil-works/pi/blob/v1.12.0/packages/tui/README.md) | `tui.ts`、`tui-main-screen.ts`、`components/` |
-
-```mermaid
-flowchart TB
-    UI[交互式 CLI] --> TUI[pi-tui 组件与渲染]
-    UI --> S
-    P[Print / JSON / RPC / SDK] --> S
-    subgraph app[pi-coding-agent]
-        S[AgentSession] --> H[SessionManager]
-        S --> E[上下文压缩与扩展]
-        Tools[read / edit / write / bash]
-    end
-    S --> A
-    subgraph core[pi-agent-core]
-        A[Agent 状态和订阅] --> Loop[Agent Loop]
-        Loop -.事件.-> A
-    end
-    A -.事件.-> S
-    Loop -->|通过注入的流函数| AI[pi-ai 模型协议适配]
-    AI <--> LLM[模型服务]
-    Loop -->|调用已注册工具| Tools
-    Tools --> FS[文件系统或执行环境]
-```
-
-图中箭头表示主要运行时协作。内核通过工具接口调用应用装配好的 `read`，无需导入整个编程应用。反过来，应用层可以同时使用模型层与运行时层。
-
-#### 源码目录树
-
-```text
-pi/
-└── packages/
-    ├── ai/src/
-    │   ├── types.ts                模型、消息、流事件
-    │   ├── models.ts               模型查询和路由
-    │   ├── api/                    各 API 的适配
-    │   └── providers/              Provider 装配
-    ├── agent/src/
-    │   ├── agent.ts                状态、队列、订阅
-    │   ├── agent-loop.ts           请求、执行、回填和停止
-    │   └── types.ts                运行配置与工具协议
-    ├── coding-agent/src/
-    │   ├── core/
-    │   │   ├── sdk.ts              创建 Agent 与 AgentSession
-    │   │   ├── agent-session.ts    会话级输入、执行和恢复
-    │   │   ├── session-manager.ts  持久化、活动分支
-    │   │   ├── tools/              内置工具
-    │   │   ├── compaction/         压缩
-    │   │   └── extensions/         扩展注册和分发
-    │   └── modes/                  交互、打印、JSON、RPC
-    └── tui/src/
-        ├── tui.ts                  组件与渲染调度
-        ├── tui-main-screen.ts      主屏显示
-        └── components/             组件实现
-```
-
-目录树只展示本课的路径。读源码时用 `packages/agent` 定位，写代码导入时用包名 `@earendil-works/pi-agent-core`。这两处名称不必相同。
-
-#### 4.1 模型层如何隐藏差异
-
-一家供应商把参数分为多个增量片段，另一家可能一次发回完整对象。若主循环分别解析每一种原始协议，新增供应商就会影响工具调度。`pi-ai` 提供模型描述、消息类型和统一流事件。适配器处理具体 API 的格式。不同模型仍有能力限制，例如某些模型不支持图片。统一接口让调用方知道在何处处理差异。
-
-#### 4.2 Agent 和 Agent Loop 为什么分开
-
-`Agent` 持有模型、工具、消息、流式状态和待处理队列，提供 `prompt()`、`continue()`、`abort()` 等操作。`runAgentLoop` 接收运行所需的上下文、配置和回调，协调一次执行。一个长寿命的 Agent 可以多次启动循环。若只想测试“收到调用后会做什么”，直接调用底层循环也可以。
-
-#### 4.3 AgentSession 为什么还需要 SessionManager
-
-用户可能希望展开提示模板、读取项目约定、恢复昨天的会话，甚至在上下文不足时压缩并重试。`AgentSession` 负责组织这些行为。`SessionManager` 关注记录和分支，知道该沿着哪条路径恢复历史。持久化会话可以写成 JSONL，每行一个 JSON 对象。活动分支以外的记录可以留在文件中，却不出现在当前请求里。
-
-#### 4.4 同一个核心可以有几种界面
-
-交互模式用 `pi-tui` 展示输入、工具进度和 Markdown。Print 适合脚本取得最终回答，JSON 模式向标准输出写事件，RPC 允许另一个进程通过 JSONL 发命令，TypeScript SDK 则在进程内直接操作会话对象。想给工具换个进度条，先看交互层。想改模型可见内容，先看请求准备逻辑。两处修改的影响范围完全不同。
-
-#### 4.5 用一个产品变化验证职责划分
-
-假设要让一次失败的读取在另一个界面里重试。`Agent` 提供开始、继续、取消的机制，`AgentSession` 判断新输入能否开始，是否要在当前执行后继续。`SessionManager` 提供当前分支的上下文。界面通过订阅显示进度，本身无需知道文件读取实现。若仍需更改底层 HTTP 重试行为，应追到 `pi-ai` 或相应 Provider。
-
-| 需求 | 首选落点 | 原因 |
-| --- | --- | --- |
-| 把错误结果标红 | 终端应用与 TUI 组件 | 颜色只影响展示 |
-| 新增一个图片理解模型 | 模型层及应用模型配置 | 模型能力和线上格式由这里定义 |
-| 加“读取后要关联原调用”的断言 | Agent Core | 编程工具和其他业务工具都依赖关联 |
-| 恢复昨天的第二个分支 | AgentSession 与 SessionManager | 读取记录、选择分支、恢复运行涉及不同职责 |
-| 将项目的团队规则注入下一次请求 | 应用资源与扩展 | 团队约定属于项目配置 |
-
-这组落点是假设暂无其他项目约束时的定位方法。遇到跨层问题，先找负责决策的组件，再找负责保存和呈现的组件。
-
-### 5. 用五个概念读懂一次执行
-
-| 概念 | 在本例中的含义 | 容易误判的地方 |
-| --- | --- | --- |
-| Session | 可以继续对话的会话 | 同一个会话可以容纳多次运行 |
-| Run | 从 `agent_start` 到 `agent_end` 的一次底层执行 | 会话层可能因恢复或重试启动下一次执行 |
-| Turn | 一次助手响应及它产生的工具调用和结果 | 一轮可请求多个工具 |
-| Message | 一条用户、助手、工具结果或其他内部消息 | 助手消息中可以同时有文本和多次调用 |
-| Event | 执行过程中的通知 | 多个增量事件可能只描述一条消息 |
-
-假设屏幕上先出现 `Hello`，后出现 ` World`。两次 `message_update` 可以属于同一条消息，完成时的 `message_end` 才携带完整消息。统计回答次数时，不要把每个文本增量都算成一次回答。
-
-```text
-Session（今天讨论一个项目）
-├── Run A（查询版本）
-│   ├── Turn 1  用户输入 → 助手调用 → 工具结果
-│   └── Turn 2  助手回答
-└── Run B（追问该依赖的用途）
-    └── Turn 1  新输入 → 助手回答
-```
-
-把 Event 画在这棵树旁边。它可以报告消息的局部变化、工具进度或整个运行的结束。一个流式消息有十次增量，树上仍只多一条消息。这张图描述普通执行路径，后面会看到会话层还能主动开始新的运行。
-
-### 6. 完整时序与两份请求快照
-
-下面固定一条正常路径。无额外输入、无重试、没有扩展改写上下文。界面和持久化细节暂时省略。
+## 6.1 完整时序图
 
 ```mermaid
 sequenceDiagram
-    actor U as 用户
-    participant S as AgentSession
-    participant A as Agent Core
-    participant M as 模型服务与适配器
-    participant R as read 工具
-    participant F as 文件系统
-    U->>S: 查询声明的 TypeScript 版本
-    S->>A: agent.prompt(messages)
-    Note over A,M: Turn 1
-    A->>M: 用户问题和工具定义
-    M-->>A: read 调用 call_001
-    A->>R: execute 读取 package.json
-    R->>F: 打开并读取
-    F-->>R: 文件内容
-    R-->>A: 工具输出
-    A->>A: 按 call_001 创建并记录工具结果
-    Note over A,M: Turn 2
-    A->>M: 历史含原调用和工具结果
-    M-->>A: 声明版本为 5.8.3
-    A-->>S: agent_end
-    S-->>U: 经界面呈现结果和结束状态
+    actor User as 用户
+    participant UI as 交互层
+    participant Session as AgentSession
+    participant Agent as Agent Core
+    participant AI as pi-ai
+    participant Model as 大模型
+    participant Tool as Read Tool
+    participant FS as 文件系统
+
+    User->>UI: 查询 TypeScript 版本
+    UI->>Session: prompt()
+    Session->>Session: 准备输入和上下文
+    Session->>Agent: agent.prompt()
+
+    Note over Agent,Model: Turn 1
+
+    Agent->>AI: 发起模型请求
+    AI->>Model: 发送消息与工具定义
+    Model-->>AI: 返回 read 工具调用
+    AI-->>Agent: AssistantMessage
+
+    Agent->>Tool: execute(package.json)
+    Tool->>FS: 读取文件
+    FS-->>Tool: 文件内容
+    Tool-->>Agent: ToolResult
+
+    Agent->>Agent: 将工具结果加入历史
+
+    Note over Agent,Model: Turn 2
+
+    Agent->>AI: 携带工具结果再次请求
+    AI->>Model: 发送更新后的上下文
+    Model-->>AI: TypeScript 版本为 5.8.3
+    AI-->>Agent: AssistantMessage
+
+    Agent-->>Session: agent_end
+    Session-->>UI: agent_settled
+    UI-->>User: 展示最终结果
 ```
 
-**步骤一，接收输入。** 空闲会话收到 `session.prompt(text)`，先处理模板、技能和输入钩子，再检查模型与认证。若已有任务在运行，新的输入需要按照队列策略处理，不能假定总能并发启动另一个 Run。
+为了突出主线，图中省略了流式事件转发、消息持久化和部分启动过程。真实界面可以在任务执行过程中持续展示内容。
 
-**步骤二，准备第一次请求。** 下面是逻辑快照，不代表任一供应商的 HTTP 报文。工具的名称、用途和参数会影响模型决策，本地 `execute` 函数保留在执行进程。
+---
+
+## 6.2 第一步：接收用户输入
+
+用户输入以下文本。
 
 ```text
-基础指令     你是一个编程助手
-可用工具     read(path, offset?, limit?)
-user         读取 package.json，查询 TypeScript 声明版本
+请读取 package.json，告诉我 TypeScript 的版本。
 ```
 
-**步骤三，获得调用。** 模型返回包含 `call_001` 的助手消息。运行时从完整响应的 `content` 中提取类型为 `toolCall` 的块。即使参数片段看起来已经是合法 JSON，若最终响应因为长度限制被截断，这个版本的循环仍会把该消息内的工具调用处理为失败，避免执行不完整意图。
+交互层将用户输入提交给 `AgentSession`。
 
-**步骤四，执行读取。** [读取工具的参数](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/tools/read.ts#L14-L18)包括路径、从 1 开始的可选起始行和行数限制。读取文本时，超出输出限制会截断并提示后续偏移。假设依赖位于文件末尾，第一段没有出现 `typescript`，此时直接回答“项目没有 TypeScript”有什么漏洞？
+概念上相当于：
 
-**步骤五，把结果变成消息。** 为节省篇幅，下面只展示文件的一项依赖并省略时间戳。
+```typescript
+await session.prompt(
+    "请读取 package.json，告诉我 TypeScript 的版本。"
+)
+```
+
+在进入 Agent Core 之前，应用层可能需要完成：
+
+- 输入处理。
+- 技能与模板展开。
+- 模型配置检查。
+- 身份认证检查。
+- 当前运行状态检查。
+- 扩展事件处理。
+
+准备完成后，AgentSession 将消息交给 Agent。
+
+```typescript
+await this.agent.prompt(messages)
+```
+
+**源码入口**
+
+[agent-session.ts · prompt()](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/agent-session.ts#L2257-L2310)
+
+---
+
+## 6.3 第二步：构建第一次模型请求
+
+此时模型还不知道文件内容。
+
+它能够看到的主要信息包括：
+
+- 系统指令。
+- 用户输入。
+- 可用工具及其参数描述。
+- 当前有效历史。
+- 模型调用配置。
+
+为了便于阅读，我们使用简化后的逻辑请求结构表示。
 
 ```json
 {
-  "role": "toolResult",
-  "toolCallId": "call_001",
-  "toolName": "read",
-  "content": [{"type": "text", "text": "{\"dependencies\":{\"typescript\":\"5.8.3\"}}"}],
-  "isError": false
+  "systemPrompt": "你是一个编程助手。",
+  "messages": [
+    {
+      "role": "user",
+      "content": "读取 package.json，查询 TypeScript 版本。"
+    }
+  ],
+  "tools": [
+    {
+      "name": "read",
+      "description": "读取文件"
+    }
+  ]
 }
 ```
 
-**步骤六，加入历史。** 调用块的 `id` 和结果的 `toolCallId` 必须相同。即使同一响应连读两份文件、工具名完全相同，仍能对应到正确的请求。Core 将结果加入当前上下文和本次新增消息集合。前者服务于下一次推理，后者便于返回本次执行产生的消息。
+这里有一个非常重要的细节。
 
-**步骤七，再次请求。** 对照下面的逻辑快照，圈出第二次请求新增的两项信息。
+**模型能够看到工具描述，但通常不会收到工具对应的本地 TypeScript 实现。**
 
-```text
-基础指令     你是一个编程助手
-可用工具     read(path, offset?, limit?)
-user         读取 package.json，查询 TypeScript 声明版本
-assistant    call_001 → read({"path":"package.json"})
-toolResult   call_001 → 文件内容，含 "typescript": "5.8.3"
-```
+模型只需要知道：
 
-**步骤八，结束执行。** 模型现在可以生成文本回答。没有新的工具调用、排队消息或显式继续要求时，底层运行结束。会话层随后检查是否还有待恢复的工作。这个例子最终有 **1 次用户输入、1 次底层 Run、2 个 Turn、1 次读取**。
+- 工具叫什么。
+- 工具能做什么。
+- 应该提供哪些参数。
 
-#### 6.1 在八个关键点比较数据
+工具的执行逻辑保留在应用程序中。
 
-息屏运行同样的任务时，哪些数据仍然存在？沿着一次 `session.prompt()` 填表。若要实际调试，可以在源码处记下值或用测试替换下游实现。
+---
 
-| 断点 | 观察值 | 在本例应满足 |
-| --- | --- | --- |
-| 用户输入准备后 | 用户消息文本 | 询问声明值，尚无版本内容 |
-| 构造首次请求时 | 统一消息序列与工具定义 | 有用户问题和 `read` 说明 |
-| 首次流结束时 | 最终助手消息的 `content` | 包含 `read` 和 `call_001` |
-| 工具接到参数时 | 工具名、`path`、信号 | 本例路径为 `package.json` |
-| 工具完成时 | 返回内容、是否错误 | 返回样例数据且未报错 |
-| 结果加入历史时 | `toolCallId` | 同一条调用仍是 `call_001` |
-| 构造第二次请求时 | 转换后的上下文 | 能按 ID 找到调用与结果这对消息 |
-| 完成时 | 最终文本、底层终态、会话终态 | 有声明值，且没有后续工作 |
+## 6.4 第三步：模型生成工具调用
 
-把第一条助手响应的内容写开看，模型可能在一个消息内同时包含预告文本和调用。下面是简化快照。
+模型判断需要读取文件，返回一条助手消息。
 
 ```json
 {
   "role": "assistant",
   "content": [
-    { "type": "text", "text": "我先检查依赖声明。" },
     {
       "type": "toolCall",
       "id": "call_001",
       "name": "read",
-      "arguments": { "path": "package.json" }
+      "arguments": {
+        "path": "package.json"
+      }
     }
   ],
   "stopReason": "toolUse"
 }
 ```
 
-第一段文本只描述意图，不能当作“已查过”。程序检查工具调用块后去派发。第二次模型请求正常结束时，完整助手消息可以形如下面这样。
+Agent Loop 从助手消息中提取工具调用。
+
+Pi 源码中的关键逻辑如下。
+
+```typescript
+const toolCalls = message.content.filter(
+    (c) => c.type === "toolCall"
+)
+```
+
+源码位置：
+
+[agent-loop.ts · 工具调用识别](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L267-L287)
+
+这段代码也说明了为什么模型输出不能仅被当作普通字符串处理。
+
+一次 AssistantMessage 可以包含多个内容块，其中可能同时存在文本和工具调用。
+
+---
+
+## 6.5 第四步：实际执行工具
+
+Agent Core 找到名称为 `read` 的工具。
+
+Pi 的读取工具定义位于：
+
+[tools/read.ts](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/tools/read.ts#L232-L262)
+
+简化后的工具结构如下。
+
+```typescript
+{
+    name: "read",
+
+    description: "Read the contents of a file",
+
+    parameters: readSchema,
+
+    async execute(toolCallId, params, signal) {
+        // 解析文件路径
+        // 检查取消信号
+        // 读取文件
+        // 处理内容长度
+        // 返回结果
+    }
+}
+```
+
+实际实现还需要考虑：
+
+- 相对路径和绝对路径。
+- 文件是否存在。
+- 操作系统访问权限。
+- 图片文件。
+- 大文件读取。
+- 内容截断。
+- 取消操作。
+
+这些都是一个看起来简单的 `read` 工具背后的工程问题。
+
+### 为什么需要限制文件读取长度？
+
+假设模型请求读取一个 500 MB 的日志文件。
+
+如果工具直接将全部内容放入模型上下文，就可能导致：
+
+- 内存消耗过大。
+- 超出模型上下文窗口。
+- Token 成本增加。
+- 有效信息被大量无关内容淹没。
+
+因此，工具实现还承担着控制输入规模的职责。
+
+---
+
+## 6.6 第五步：构建工具结果
+
+工具完成读取后，Agent Core 将执行结果转换成一条 ToolResultMessage。
+
+```json
+{
+  "role": "toolResult",
+  "toolCallId": "call_001",
+  "toolName": "read",
+  "content": [
+    {
+      "type": "text",
+      "text": "{\"dependencies\":{\"typescript\":\"5.8.3\",\"react\":\"19.0.0\"}}"
+    }
+  ],
+  "isError": false
+}
+```
+
+这里重点关注一个字段。
+
+```text
+toolCallId = call_001
+```
+
+它对应前面模型生成的：
+
+```text
+toolCall.id = call_001
+```
+
+二者构成一次调用与结果之间的关联关系。
+
+假设模型同时请求读取两个文件。
+
+```text
+call_001 → package.json
+call_002 → tsconfig.json
+```
+
+即使第二个读取操作先完成，运行时仍可以通过调用 ID 将结果关联到正确的请求。
+
+源码位置：
+
+[agent-loop.ts · createToolResultMessage()](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L933-L947)
+
+---
+
+## 6.7 第六步：将工具结果加入上下文
+
+这是 Agent 工程中最重要的动作之一。
+
+```typescript
+for (const result of toolResults) {
+    currentContext.messages.push(result)
+    newMessages.push(result)
+}
+```
+
+源码位置：
+
+[agent-loop.ts · 工具结果回填](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L280-L286)
+
+这里存在两个消息集合。
+
+| 集合 | 作用 |
+|---|---|
+| `currentContext.messages` | 当前循环使用的上下文消息 |
+| `newMessages` | 本次运行新增的消息 |
+
+经过这一步，模型下一次请求就有机会获得刚刚读取的文件内容。
+
+当前对话在逻辑上变成了：
+
+```text
+User
+    查询 TypeScript 版本
+
+Assistant
+    请求 read(package.json)
+
+ToolResult
+    返回 package.json 的内容
+```
+
+第一轮 Turn 至此结束。
+
+需要注意，框架仍然可能在下一次模型请求之前进行上下文转换、压缩和格式适配。
+
+---
+
+## 6.8 第七步：第二次请求大模型
+
+第二次请求与第一次请求最大的区别在于上下文发生了变化。
+
+| 信息 | 第一次请求 | 第二次请求 |
+|---|---|---|
+| 系统指令 | 有 | 有 |
+| 用户问题 | 有 | 有 |
+| 工具描述 | 有 | 有 |
+| 已发出的工具调用 | 无 | 有 |
+| 文件内容 | 无 | 有 |
+
+模型现在可以依据真实文件内容进行回答。
 
 ```json
 {
   "role": "assistant",
-  "content": [{ "type": "text", "text": "项目声明的 TypeScript 版本是 5.8.3。" }],
+  "content": [
+    {
+      "type": "text",
+      "text": "该项目使用的 TypeScript 版本是 5.8.3。"
+    }
+  ],
   "stopReason": "stop"
 }
 ```
 
-如果第二次请求只携带 `toolResult` 而把前一条带 ID 的助手调用丢了，配对会不完整，协议适配可能无法正确解释这条结果。定位时要查看请求准备后的消息序列，单看本地工具 stdout 或 UI 卡片不够。
+本次响应没有新的工具调用。
 
-### 7. 从事件看同一次任务
+如果也没有其他待处理消息和继续执行要求，Agent Loop 就可以结束。
 
-打印事件时，先忽略系统消息和流式片段。下面是示意序列。
+---
+
+## 6.9 第八步：任务完成
+
+在这个例子中，整个过程包含：
+
+| 指标 | 数量 |
+|---|---:|
+| 用户输入 | 1 |
+| 底层 Agent Run | 1 |
+| Turn | 2 |
+| 模型请求 | 2 |
+| 工具执行 | 1 |
+| 最终回答 | 1 |
+
+这是本讲应该建立的第一个重要认知。
+
+> **用户只提交了一次任务，但 Agent 可以在内部进行多次模型请求和工具执行。**
+
+---
+
+# 7. 从事件系统观察整个执行过程
+
+前面我们从调用链理解了整个任务。
+
+现在换一个视角，通过事件观察同一个过程。
+
+## 7.1 事件时间线
+
+以下为教学场景对应的简化事件序列，省略系统消息、部分增量事件及其他辅助事件。
 
 ```text
 agent_start
-  turn_start
-    message_end          user
-    message_end          assistant，含 read 调用
-    tool_execution_start read，call_001
-    tool_execution_end   read，call_001，isError=false
-    message_end          toolResult，call_001
-  turn_end
-  turn_start
-    message_end          assistant，含最终回答
-  turn_end
+│
+├── turn_start                         # Turn 1
+│   │
+│   ├── message_start      user
+│   ├── message_end        user
+│   │
+│   ├── message_start      assistant
+│   ├── message_update     toolCall
+│   ├── message_end        assistant
+│   │
+│   ├── tool_execution_start   read
+│   ├── tool_execution_end     read
+│   │
+│   ├── message_start      toolResult
+│   ├── message_end        toolResult
+│   │
+│   └── turn_end
+│
+├── turn_start                         # Turn 2
+│   │
+│   ├── message_start      assistant
+│   ├── message_update     text
+│   ├── message_end        assistant
+│   │
+│   └── turn_end
+│
 agent_end
+│
 agent_settled
 ```
 
-| 假设你在做一个界面 | 可参考的事件 | 仍要检查什么 |
-| --- | --- | --- |
-| 固定一条流式消息的最终内容 | `message_end` | 消息角色与内容块 |
-| 结束某个工具的进度显示 | `tool_execution_end` | `isError`、`result`、`toolCallId` |
-| 统计助手轮次 | `turn_end` | 本轮可能有零个或多个工具结果 |
-| 统计底层运行 | `agent_end` | 上层仍可能自动重试 |
-| 会话本次自动工作已结束 | `agent_settled` | `aborted` 和最终错误，另需验证任务结果 |
+## 7.2 四个容易混淆的结束事件
 
-工具开始事件也可能出现在参数无效或响应截断的分支。统计实际读取次数时，应结合工具结果与执行器的计数。
+| 事件 | 说明 | 是否代表整个任务结束 |
+|---|---|---|
+| `message_end` | 一条消息生成完成 | 否 |
+| `tool_execution_end` | 一项工具执行流程结束 | 否 |
+| `turn_end` | 一次模型响应及相应工具处理结束 | 否 |
+| `agent_end` | 一次底层 Agent Run 结束 | 不一定 |
 
-[JSON 模式文档](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/json.md#L48-L60)区分了最后两个事件。在底层循环单元测试里等 `agent_settled` 会有什么结果？它由上层会话发出，只运行 Core 的测试不会产生这个事件。
+此外，当前版本还提供了应用层事件：
 
-### 8. 源码精读，沿一条调用链设置六个断点
-
-第一遍阅读只跟踪“用户问题如何得到一个可验证答案”。每走到一个断点，把一个变量名写在时序图旁。
-
-1. [sdk.ts 的组装过程](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/sdk.ts#L396-L448)。找到 `new Agent` 和 `new AgentSession`。初始工具数组为空，应用随后装配资源和工具。沿 `streamFn` 找到 `modelRuntime.streamSimple`。如果测试只想替换模型，应该从哪儿切入？
-2. [AgentSession.prompt](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/agent-session.ts#L2257-L2310) 与 [_startRun](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/agent-session.ts#L2037-L2082)。前者在异步检查后再次判断流式状态，避免两个并发输入都误判会话为空闲。后者调用 `this.agent.prompt`，并在收尾逻辑中发出会话完成通知。
-3. [Agent.runPromptMessages](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent.ts#L446-L461)。找出 `runAgentLoop` 的事件回调。跳到 [processEvents](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent.ts#L581)，观察 Agent 如何使用事件维护自己的状态。
-4. [streamAssistantResponse](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L390-L417)。先执行可选的 `transformContext`，再 `convertToLlm`，随后规范化上下文并调用流函数。内部消息、转换后的消息和线上序列化报文分属不同观察位置。
-5. [runLoop 的工具分支](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L250-L307)。搜索下面三行关键语句，注意它们之间的分支。阅读时回答“这次调用发给谁，结果被谁消费”。
-6. [执行入口](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L824-L860)通过 `prepared.tool.execute` 调用已经注册的处理器。对照 [read 的实现](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/tools/read.ts#L232-L320) 和 [结果消息构造](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L933-L952)，找到 `toolCallId` 的来源。
-
-```ts
-// 摘自不同位置，仅用于定位，不能单独运行
-const toolCalls = message.content.filter((c) => c.type === "toolCall")
-// 在工具结果循环中
-currentContext.messages.push(result)
-newMessages.push(result)
+```text
+agent_settled
 ```
 
-将 SDK 和 Core 的首个请求放在一起时，可以按下面三步阅读。代码是摘取变量后拼出的教学片段，省略了选项、认证和缓存处理。
+它表示本次会话级运行没有剩余的自动继续工作。
 
-```ts
-// 1. 应用组装时，将实际模型运行时交给 Agent
-const streamFn = (model, context, options) =>
-  modelRuntime.streamSimple(model, context, options)
+为什么 `agent_end` 之后还需要 `agent_settled`？
 
-// 2. Core 先调整内部消息，再做模型消息转换
-const messages = config.transformContext
-  ? await config.transformContext(context.messages, signal)
-  : context.messages
-const llmMessages = await config.convertToLlm(messages)
+因为底层 Agent 执行结束后，AgentSession 还可能进行：
 
-// 3. 真实调用还会规范化上下文和补充请求选项
-const contextForRequest = normalizeContext({ messages: llmMessages })
-const response = await streamFn(config.model, contextForRequest, { signal })
+- 自动重试。
+- 上下文溢出恢复。
+- 压缩后的继续执行。
+- 队列消息处理。
+
+如果我们开发一个桌面应用，希望在任务完全停止后重新启用发送按钮，就需要考虑这个差别。
+
+即便收到了 `agent_settled`，仍然需要根据错误信息和 `aborted` 等字段判断任务实际结果。
+
+**执行结束和执行成功是两个不同的判断。**
+
+官方文档：
+
+[Pi JSON Event Format](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/json.md#L48-L60)
+
+---
+
+# 8. 源码精读：沿着一条主线阅读
+
+第一次阅读大型开源工程时，最容易出现的问题是从入口文件开始逐行阅读，随后陷入大量配置、类型和初始化细节。
+
+本讲建议采用**问题驱动的源码阅读方式**。
+
+只追踪一条主线。
+
+```text
+用户输入
+    ↓
+AgentSession.prompt()
+    ↓
+Agent.prompt()
+    ↓
+runAgentLoop()
+    ↓
+runLoop()
+    ↓
+streamAssistantResponse()
+    ↓
+executeToolCalls()
+    ↓
+工具结果回填
+    ↓
+下一轮模型请求
 ```
 
-给 `context.messages` 和 `llmMessages` 各画一列。业务扩展可以让一条内部分支消息留在第一列，或先转成模型认识的角色再进入第二列。检查模型实际看到的内容时，应该观察第二列，以及其后的 Provider 请求。
+下面选择五个关键阅读点。
 
-**反向排查。** 如果界面上工具显示成功，模型却反复说没有看到文件，应先看 `toolResult` 的内容和 ID，再比较 `currentContext.messages` 与转换后的 `llmMessages`。工具完成事件能证明执行流程已结束，无法单独证明下一次请求携带了有效内容。
+## 8.1 阅读点一：Agent 是如何创建的？
 
-### 9. 实验一 · 不联网运行模型也能检查什么
+源码：
 
-用 15 分钟阅读官方的 [should handle tool calls and results](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/test/agent-loop.test.ts#L358-L452)。浏览网页即可，无需模型密钥。测试用 `echo` 替换了文件读取，把重点放在调度上。
+[sdk.ts · 创建 Agent](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/sdk.ts#L396-L448)
 
-| 找到这段逻辑 | 写下你的预测 | 对照测试证据 |
-| --- | --- | --- |
-| `streamFn` 内的 `callIndex` | 第一次与第二次分别给出什么 | 第一次请求 `echo("hello")`，第二次给出 `done` |
-| 工具内的 `executed.push` | 参数传递错会怎样 | 数组应恰好为 `["hello"]` |
-| `tool_execution_end` | 工具失败时哪个字段会变 | 测试检查 `isError` 为假 |
-| `afterToolCall` | 工具的使用量数据允许被加工吗 | 比较原始使用量和结果消息中的修改值 |
+经过删减后，可以看到如下结构。
 
-思考一个测试盲点。如果模拟模型第二次永远回答 `done`，仅检查最终文本能发现结果丢失吗？这个测试还检查了执行与返回消息，但它没有直接断言第二次模型请求里包含正确的文件内容。第 02 讲会让模拟模型拒绝在缺少证据时作答。
+```typescript
+const agent = new Agent({
+    initialState: {
+        systemPrompt: "",
+        model,
+        thinkingLevel,
+        tools: [],
+        messages: existingSession.messages
+    },
 
-#### 9.1 验证测试能够发现什么
+    convertToLlm: convertToLlmWithBlockImages,
 
-先展开 `should handle tool calls and results` 的输入和三个输出面。模型桩按调用顺序消费两份脚本，工具将实参追加到 `executed`，`afterToolCall` 看到实际使用量并返回一个改写值。
+    streamFn: async (model, context, options) => {
+        // 省略请求选项和缓存处理
+        return modelRuntime.streamSimple(
+            model,
+            context,
+            requestOptions
+        )
+    },
 
-| 改动 | 哪项断言应先报问题 | 哪项行为仍可能正常 |
-| --- | --- | --- |
-| 模型把 `hello` 写成 `hi` | `executed` 与 `["hello"]` 不相等 | 第二次仍可返回 `done` |
-| 工具不再回传 `usage` | 钩子看到的值不等于 `toolUsage` | 工具文本仍可能正确 |
-| 有工具结果但跳过 `afterToolCall` | 观测到的用量或结果消息用量不符 | 调用次数仍可能正确 |
-| 工具执行后却不发结束事件 | `toolEnd` 缺失 | 底层执行可能已经成功 |
+    transformContext: async (messages) => {
+        // 允许扩展处理上下文
+    }
+})
+```
 
-用另一条[验证上下文的测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/test/agent-loop.test.ts#L213-L251)区分“测试确实看到请求上下文”与“测试只是看到运行返回值”。阅读 `streamFn` 的参数，想想可以在哪里增加断言，要求第二次请求带有 `call_001` 的结果，而不是从进程中的其他变量取文件内容。
+### 观察重点
 
-#### 9.2 验证截断反例
+这里体现了三种重要的抽象。
 
-打开[截断响应回归测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/test/agent-loop.test.ts#L509-L580)，先标出模型的 `stopReason`，再看计数与工具结束事件。练习用一句话解释两个事实同时成立的原因。**工具事件存在，且底层工具处理器没有被执行。** `tool_execution_start` 是调度生命周期的一环。截断时，运行时仍会为调用创建失败结果，才能让观察者和历史收到一份闭合记录。
+| 字段 | 含义 |
+|---|---|
+| `streamFn` | 注入模型通信能力 |
+| `convertToLlm` | 将内部消息转换为模型兼容消息 |
+| `transformContext` | 在模型请求之前处理上下文 |
 
-#### 9.3 可选实验 · 从命令行观察真实事件
+还有一个值得思考的细节。
 
-已安装对应版本的 Pi、配置模型并具备 `jq` 时，可以在仅有本讲样例 `package.json` 的独立练习目录执行。该步骤会把问题和可能读取的内容交给模型服务，可能计费。仅用无敏感信息的隔离环境。`--no-session` 关闭此次会话文件保存，其他开关减少扩展与项目指令干扰。
+为什么创建 Agent 时：
+
+```typescript
+systemPrompt: ""
+tools: []
+```
+
+系统提示词和工具列表是空的？
+
+因为在这条 SDK 初始化路径中，后续还有 AgentSession 的运行时装配过程，需要结合资源、扩展和工具配置构建最终的可用能力。
+
+这就是分阶段初始化的体现。
+
+---
+
+## 8.2 阅读点二：Agent 如何启动运行循环？
+
+源码：
+
+[agent.ts · runPromptMessages()](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent.ts#L446-L461)
+
+重点寻找以下调用：
+
+```typescript
+await runAgentLoop(...)
+```
+
+阅读时尝试回答三个问题。
+
+1. 用户输入从哪里获得？
+2. 当前运行状态如何传入？
+3. Agent Loop 发出的事件交给谁处理？
+
+特别关注下面这个回调。
+
+```typescript
+(event) => this.processEvents(event)
+```
+
+这意味着底层 Agent Loop 发出的事件也会进入 Agent 自身的状态处理逻辑。
+
+事件既服务于外部界面，也参与内部状态维护。
+
+---
+
+## 8.3 阅读点三：主循环在哪里？
+
+源码：
+
+[agent-loop.ts · runLoop()](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L172-L330)
+
+第一次阅读时，先搜索三个关键位置。
+
+### 位置 A：请求模型
+
+```typescript
+const message = await streamAssistantResponse(...)
+```
+
+### 位置 B：识别工具调用
+
+```typescript
+const toolCalls = message.content.filter(
+    (c) => c.type === "toolCall"
+)
+```
+
+### 位置 C：执行工具
+
+```typescript
+await executeToolCalls(...)
+```
+
+然后观察这些代码外围的循环条件。
+
+你会发现，实际的 Pi Agent Loop 比本讲开头的最小循环复杂得多。
+
+它还需要考虑：
+
+- 用户中途追加的消息。
+- Follow-up 队列。
+- 模型响应被截断。
+- 显式继续或结束要求。
+- 异常和取消。
+- 工具批次要求提前终止。
+
+这些细节将在第 06 讲中逐行分析。
+
+本讲先建立主干认知。
+
+---
+
+## 8.4 阅读点四：模型请求前发生了什么？
+
+源码：
+
+[agent-loop.ts · streamAssistantResponse()](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L390-L417)
+
+关键逻辑如下。
+
+```typescript
+let messages = context.messages
+
+if (config.transformContext) {
+    messages = await config.transformContext(
+        messages,
+        signal
+    )
+}
+
+const llmMessages =
+    await config.convertToLlm(messages)
+```
+
+这里需要特别注意执行顺序。
+
+```mermaid
+flowchart LR
+    A[AgentMessage 数组] --> B[transformContext]
+    B --> C[转换后的内部消息]
+    C --> D[convertToLlm]
+    D --> E[模型兼容消息]
+    E --> F[模型请求]
+```
+
+为什么需要这两个步骤？
+
+因为 Agent 内部维护的消息与模型实际接受的消息可能存在差异。
+
+例如，应用程序内部可能存在以下消息。
+
+```text
+用户消息
+助手消息
+工具执行结果
+自定义扩展消息
+本地命令执行记录
+系统通知
+```
+
+其中有些信息适合发送给模型，有些需要转换，还有些只用于应用内部展示。
+
+这说明：
+
+> **Agent 保存的全部历史记录，与一次模型请求实际使用的上下文，可以是不同的数据集合。**
+
+这是后续研究上下文工程与会话存储时非常重要的基础。
+
+---
+
+## 8.5 阅读点五：工具究竟在哪里执行？
+
+源码：
+
+[agent-loop.ts · executePreparedToolCall()](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L824-L860)
+
+重点寻找：
+
+```typescript
+const result = await prepared.tool.execute(...)
+```
+
+到了这里，Agent Core 真正调用了一个具体工具的实现。
+
+对于文件读取任务，执行路径最终进入：
+
+```text
+packages/coding-agent/src/core/tools/read.ts
+```
+
+对于自定义数据库工具，则可能进入开发者自己编写的：
+
+```text
+extensions/database-tool.ts
+```
+
+Agent Core 只需要知道如何通过统一接口调用工具并处理结果。
+
+它无需理解每一种业务工具的具体实现。
+
+这正是工具系统能够扩展的重要原因。
+
+---
+
+# 9. 动手实验
+
+## 实验一：通过官方测试理解 Agent Loop
+
+**难度**：★☆☆☆☆  
+**预计时间**：15 分钟  
+**前置条件**：无需 API Key，无需安装 Pi。
+
+打开官方测试文件：
+
+[agent-loop.test.ts · should handle tool calls and results](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/test/agent-loop.test.ts#L358-L452)
+
+这个测试非常适合第一次学习 Agent 框架。
+
+它没有依赖真实大模型，而是通过模拟响应测试工具调用过程。
+
+### 步骤一：找到模拟工具
+
+测试定义了一个名为 `echo` 的工具。
+
+其逻辑可以简化为：
+
+```typescript
+async function execute(params) {
+    return {
+        content: [
+            {
+                type: "text",
+                text: `echoed: ${params.value}`
+            }
+        ]
+    }
+}
+```
+
+输入：
+
+```json
+{
+  "value": "hello"
+}
+```
+
+输出：
+
+```text
+echoed: hello
+```
+
+### 步骤二：找到模拟大模型
+
+测试通过 `streamFn` 控制两次模型响应。
+
+```text
+第一次调用
+    返回 echo 工具请求
+
+第二次调用
+    返回最终文本 done
+```
+
+整个模型行为是确定的。
+
+这样做的好处是，即使没有真正的大模型，我们仍然能够测试：
+
+- Agent 是否正确识别工具调用。
+- 工具是否被执行。
+- 工具执行事件是否产生。
+- 工具结果是否进入运行返回的消息集合。
+- Agent 是否能够继续完成任务。
+
+### 步骤三：寻找测试断言
+
+在测试代码中找到：
+
+```typescript
+expect(executed).toEqual(["hello"])
+```
+
+它验证了什么？
+
+它验证工具实际执行了一次，并且接收到了预期参数。
+
+接着找到：
+
+```typescript
+expect(toolStart).toBeDefined()
+expect(toolEnd).toBeDefined()
+```
+
+它验证工具执行生命周期事件确实产生。
+
+最后，观察测试如何从返回消息中查找：
+
+```typescript
+message.role === "toolResult"
+```
+
+并验证经过 `afterToolCall` 处理的使用量信息。
+
+### 思考题
+
+如果只验证模型最后返回了 `done`，能否证明工具被正确执行？
+
+不能。
+
+因为这里的模型响应是预先编写好的，即使工具实现出现错误，模拟模型仍然可能返回同样的 `done`。
+
+因此，一个可靠的 Agent 测试需要检查中间状态和实际执行结果。
+
+---
+
+## 实验二：观察一次真实的 Agent 执行过程
+
+**难度**：★★☆☆☆  
+**预计时间**：10 分钟  
+**前置条件**：已安装对应版本的 Pi，完成模型配置，并安装 `jq`。
+
+本实验为选做内容，会产生真实模型请求。
+
+准备一个独立的测试目录，其中只有一个普通的 `package.json`。
+
+```json
+{
+  "name": "pi-lesson-01",
+  "dependencies": {
+    "typescript": "5.8.3"
+  }
+}
+```
+
+在该目录中执行：
 
 ```bash
-set -o pipefail
-pi --mode json --no-session --no-extensions --no-skills --no-context-files \
-  --tools read "请用 read 读取 package.json，告诉我 TypeScript 的声明版本。" |
-tee events.jsonl |
-jq -c 'select(.type != "message_update" and .type != "message_start") |
-  [.type, .message.role, .toolName, .toolCallId, .isError, .aborted]'
+pi --mode json \
+  --no-session \
+  --no-extensions \
+  --no-skills \
+  --no-context-files \
+  --tools read \
+  "请使用 read 工具读取 package.json，并告诉我 TypeScript 的版本。"
 ```
 
-记下 `turn_start` 的数量、工具 ID 和结束状态。若与本讲不同，先检查模型是否直接作答、重复读取或发生错误。要查看助手最终文本，可改用 `jq 'select(.type=="message_end" and .message.role=="assistant") | .message.content'` 处理原始输出。没有模型时，直接按第 7 节做纸面推演。
+其中各参数的作用如下。
 
-#### 9.4 按记录顺序核对结果
+| 参数 | 作用 |
+|---|---|
+| `--mode json` | 按 JSONL 输出运行事件 |
+| `--no-session` | 不保存本次会话文件 |
+| `--no-extensions` | 关闭自动发现、已配置及内置扩展 |
+| `--no-skills` | 关闭自动发现和已配置的技能 |
+| `--no-context-files` | 关闭项目上下文文件发现 |
+| `--tools read` | 选择读取工具 |
 
-JSON 模式一行一个事件。前一条命令通过 `tee` 将原始事件写入 `events.jsonl`，同时把筛选后的摘要显示在终端。确认日志中只有教学数据，再用下列命令分别查工具和最终回答。将 `jq` 的输入指向同一个文件，可以避免为了观察不同字段而重复调用模型。
+这些参数用于减少其他功能对实验结果的影响。工具选择本身不提供操作系统级文件隔离，因此应在无敏感资料的测试环境下执行。
+
+如果事件输出太多，可以使用 `jq` 过滤。
 
 ```bash
-jq -c 'select(.type == "tool_execution_end") |
-  {toolCallId, toolName, isError, durationMs}' events.jsonl
-
-jq -r 'select(.type == "message_end" and .message.role == "assistant") |
-  .message.content[] | select(.type == "text") | .text' events.jsonl
-
-jq -c 'select(.type == "turn_end" or .type == "agent_end" or .type == "agent_settled") |
-  {type, willRetry, aborted}' events.jsonl
+pi --mode json \
+  --no-session \
+  --no-extensions \
+  --no-skills \
+  --no-context-files \
+  --tools read \
+  "请使用 read 工具读取 package.json，并告诉我 TypeScript 的版本。" |
+jq -c '
+  select(
+    .type != "message_update" and
+    .type != "message_start"
+  ) |
+  [
+    .type,
+    .message.role,
+    .toolName,
+    .toolCallId,
+    .isError,
+    .aborted
+  ]
+'
 ```
 
-先按 `toolCallId` 配对工具记录，再根据 `message_end` 判断助手完整回答，最后检查是否结束。`durationMs` 空缺时不能当作执行耗时为 0。若只看得到最终回答，至少再检查 `message_end` 中是否出现过对应的 `toolResult`。
+### 实验记录表
 
-| 实验现象 | 排查步骤 | 可能的结论 |
-| --- | --- | --- |
-| 第一轮就返回版本 | 检查工具事件和请求是否预先带有文件内容 | 无读取证据时，回答可能是猜测 |
-| 读取成功后仍说没看到文件 | 检查结果、工具 ID、历史转换 | 文件已读，模型输入仍可能缺少证据 |
-| `isError=true` 后再次请求模型 | 读下一轮上下文 | 模型收到的是错误结果，可以据此说明失败 |
-| `agent_end` 后又出现 `agent_start` | 看 `willRetry` 和最后的 `agent_settled` | 会话层触发了另一次底层运行 |
+请根据实际事件填写以下内容。
 
-### 10. 工程设计思考
+| 观察指标 | 实际结果 |
+|---|---|
+| `agent_start` 次数 | |
+| `turn_start` 次数 | |
+| Assistant Message 数量 | |
+| `tool_execution_start` 次数 | |
+| 工具名称 | |
+| Tool Call ID | |
+| 工具是否成功 | |
+| `turn_end` 次数 | |
+| `agent_end` 次数 | |
+| 是否收到 `agent_settled` | |
+| 最终回答 | |
 
-**为什么不让界面直接调用模型 API？** 试着加入第二个入口，例如用 RPC 将事件发给编辑器。如果两个入口分别实现工具循环，修一次“工具失败后丢失历史”就得改两处。把请求和回填留给同一内核，入口只需约定怎样呈现失败。代价是事件协议也成为需要维护的接口。
+真实模型具有一定的不确定性，如果执行轨迹与示例不同，应根据事件记录解释产生差异的原因。
 
-**模型已经输出符合 schema 的路径，为什么还要检查？** 字符串类型无法说明一个路径是否属于当前项目。要区分结构检查、授权和真正打开文件时的系统错误。前者防止格式错误，中间一步体现应用规则，最后一步仍可能遇到文件消失。三者都值得单独测试。
+---
 
-**把错误回填是否一定能修好问题？** 对路径拼写错误，下轮有机会纠正。对明确拒绝的访问，应用应维持限制，模型可以解释证据缺失。记录错误不意味着授权重试，更无法保证最终回答正确。
+# 10. 工程设计思考
 
-### 11. 本讲知识地图
+学完基础架构后，我们进一步思考四个工程问题。
+
+## 10.1 为什么 Agent Core 不直接调用某个模型的 API？
+
+如果直接依赖某一个模型服务商，替换模型就可能需要修改主循环。
+
+通过统一接口和注入的 `streamFn`，可以实现：
+
+- 切换模型。
+- 接入自定义模型。
+- 使用模拟模型开展测试。
+- 在模型调用前后增加监控。
+- 独立处理不同 Provider 的通信差异。
+
+对应的软件工程思想是**依赖注入与接口隔离**。
+
+## 10.2 为什么工具参数必须校验？
+
+模型生成的工具参数不一定符合预期。
+
+例如：
+
+```json
+{
+  "name": "read",
+  "arguments": {
+    "limit": "很多"
+  }
+}
+```
+
+这个请求缺少文件路径，而且 `limit` 的类型错误。
+
+工具运行时需要在执行前检查参数，并将可理解的错误信息返回给模型。
+
+对可能产生副作用的工具，还需要进行权限与业务规则检查。
+
+## 10.3 为什么工具执行失败后，Agent 仍然可以继续？
+
+假设运行时尝试读取：
+
+```text
+package.json
+```
+
+但是文件并不存在。
+
+工具可以返回一条失败结果。
+
+```json
+{
+  "role": "toolResult",
+  "toolCallId": "call_001",
+  "toolName": "read",
+  "isError": true,
+  "content": [
+    {
+      "type": "text",
+      "text": "File not found: package.json"
+    }
+  ]
+}
+```
+
+模型获得这个结果后，还可以尝试：
+
+- 查看当前目录。
+- 判断项目结构。
+- 尝试其他文件位置。
+- 向用户说明无法完成的原因。
+
+对于 Agent 来说，一次工具失败也可能提供有价值的环境信息。
+
+这正是 Agent Loop 相比固定执行流程具有适应性的原因之一。
+
+## 10.4 为什么需要把会话持久化与模型上下文分开？
+
+假设一个用户与 Agent 连续交互了三天。
+
+历史记录已经超过模型能够接受的最大上下文窗口。
+
+此时存在两个不同的问题。
+
+| 问题 | 解决方式 |
+|---|---|
+| 如何保留完整工作记录？ | 会话持久化 |
+| 下一次模型请求应使用哪些信息？ | 上下文选择与压缩 |
+
+Pi 的会话树可以保留原始历史，同时利用压缩摘要构建后续模型请求。
+
+因此，历史保存量不必严格等于模型每次接收到的信息量。
+
+这一部分将在第 11、12 讲深入展开。
+
+---
+
+# 11. 本讲知识地图
 
 ```mermaid
 mindmap
-  root((Pi))
-    设计
-      最小内核
-      组合与扩展
-    运行
-      会话与状态
-      模型决策
-      工具执行与回填
-    观察
-      消息与增量
-      轮次与结束
-      记录与分支
+  root((Pi Agent))
+    设计思想
+      极简内核
+      组合
+      依赖注入
+      事件驱动
+      扩展机制
+    模型层 pi-ai
+      Provider
+      Model
+      Message
+      Streaming
+    运行时 pi-agent-core
+      Agent
+      Agent Loop
+      Agent State
+      Tool Calling
+      Events
+    应用层 pi-coding-agent
+      AgentSession
+      SessionManager
+      Tools
+      Extensions
+      Compaction
+    交互层
+      TUI
+      Print
+      JSON
+      RPC
+      SDK
+    生命周期
+      Session
+      Run
+      Turn
+      Message
+      Event
 ```
 
-### 12. 课后练习
+---
 
-先口述七个短问题。谁提供工具清单？谁提出调用？谁读磁盘？哪两个字段关联调用和结果？两段文本增量产生几条消息？工具结束说明了什么？哪一层可以在运行结束后安排重试？
+# 12. 课后练习
+
+## 12.1 基础理解题
+
+1. Agent Harness 解决了哪些大模型自身无法独立解决的工程问题？
+2. `pi-ai` 与 `pi-agent-core` 的职责分别是什么？
+3. `Agent` 与 `AgentSession` 为什么需要分开设计？
+4. 模型生成 `toolCall` 时，工具是否已经执行？
+5. 为什么一次用户请求可能触发多次模型请求？
+6. Message 与 Event 有什么区别？
+7. 为什么工具需要唯一的调用 ID？
+
+## 12.2 架构分析题
+
+假设现在需要增加一个数据库查询工具。
+
+```text
+query_database(sql)
+```
+
+请回答：
+
+- 工具定义应该放在哪个模块？
+- 是否需要修改 Agent Loop？
+- 谁负责校验 SQL 参数？
+- 谁负责访问数据库？
+- 查询结果如何返回给模型？
+- 如果结果有一百万行，应在哪一层限制输出？
+- 如果希望通过扩展提供该工具，需要哪些能力？
+
+## 12.3 执行过程推演题
+
+假设用户要求：
+
+> 帮我检查项目使用的 TypeScript 版本和编译目标。
+
+模型执行过程如下。
+
+```text
+第一次模型响应
+    请求读取 package.json
+    请求读取 tsconfig.json
+
+两个工具执行完成
+
+第二次模型响应
+    给出最终回答
+```
+
+请填写：
+
+| 指标 | 数量 |
+|---|---:|
+| 用户输入次数 | ? |
+| Agent Run 次数 | ? |
+| Turn 次数 | ? |
+| 模型请求次数 | ? |
+| 工具调用次数 | ? |
+| 工具结果消息数量 | ? |
+| Assistant Message 数量 | ? |
 
 <details>
-<summary>短题参考答案</summary>
+<summary>点击查看参考答案</summary>
 
-应用装配可见能力，模型提出调用，工具通过操作系统读取。调用的 `id` 对应结果的 `toolCallId`。同一消息的两段增量仍属于一条消息。工具结束只说明该调用已经收尾，结果可能为错误。会话层仍可依据策略发起重试。
+假设没有自动重试、取消和其他附加工作。
+
+| 指标 | 数量 |
+|---|---:|
+| 用户输入次数 | 1 |
+| Agent Run 次数 | 1 |
+| Turn 次数 | 2 |
+| 模型请求次数 | 2 |
+| 工具调用次数 | 2 |
+| 工具结果消息数量 | 2 |
+| Assistant Message 数量 | 2 |
+
+两个工具调用可以由同一条 AssistantMessage 同时提出，因此第一轮仍然只计算一次 Turn。
 
 </details>
 
-再用以下四题检验你能否迁移这套判断。
+## 12.4 开放思考题
 
-1. 第一次模型响应同时要求读取 `package.json` 和 `tsconfig.json`，第二次响应直接回答。无其他工作时，有几个 Turn、几次工具调用和几条工具结果？
-2. 如果工具读取失败，为什么仍可能看到第二次模型响应？读取被截断时又应该怎么办？
-3. 如果在数据分析助手里新增查询工具，哪些逻辑留在通用内核？谁负责授权和控制行数？
-4. 历史已经保存，为什么模型不一定知道昨天另一个分支中的决定？
+假设让你重新设计一个 Agent 框架，以下功能分别应该放在内核、应用层还是扩展层？
 
-<details>
-<summary>核对推演与设计取舍</summary>
+- 自动任务规划。
+- 工具执行。
+- Git 提交。
+- 权限审批。
+- 模型调用。
+- 多智能体协作。
+- 对话压缩。
+- 企业微信通知。
 
-1. 一次 Run，两轮，两次调用，两条结果，两条助手消息。统计时按响应划分轮次。
-2. 失败可以作为带 `isError` 的结果交给模型，它可能改查其他文件或说明无法回答。截断只代表看到了局部内容，检查提示的偏移再决定是否续读。
-3. 调用调度、校验流程和结果配对可以复用。业务工具和数据服务负责查询权限、只读约束与返回上限。若功能只对一个团队开放，可用扩展注册。
-4. 会话保存、分支选择、历史压缩和模型消息转换会影响最终请求。检查活动分支和实际请求比直接翻整个日志更有针对性。
+请给出自己的架构方案，并说明这样划分的原因。
 
-</details>
+这道题没有唯一答案。重点是理解模块边界的设计依据。
 
-**迁移题。** 给同一个 Harness 接一个“从只读报表取销量”的工具。用不同的工具名和结果字段重画时序图。保留首次请求、工具执行、带 ID 回填、再次请求四个动作。模型的输入内容和授权对象会改变，调度流程仍能复用。最后解释为何只查看 UI 的“完成”无法证明结果来自报表。
+---
 
-### 13. 本讲源码阅读清单
+# 13. 本讲源码阅读清单
 
-| 阅读顺序 | 在什么时候打开 | 拿走的证据 |
-| --- | --- | --- |
-| [How Pi Works](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/how-pi-works.md) | 画第一版流程图 | 官方对 Turn、上下文和分支的定义 |
-| [Agent 类型](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/types.ts#L381-L535) | 给图加值和字段 | 状态、工具、消息和循环事件的边界 |
-| [应用组装](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/sdk.ts#L396-L448) | 想知道依赖从哪里来 | 创建 Agent 时注入的流函数与转换器 |
-| [循环与模型响应](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L250-L307) | 验证第二次请求的前提 | 结果回填先于继续条件 |
-| [工具调用实验](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/test/agent-loop.test.ts#L358-L452) | 为图补上断言 | 调用次数、执行事件和结果记录 |
+建议按照以下顺序阅读，暂时不需要逐行理解全部实现。
 
-### 14. 本讲总结
+| 顺序 | 源码或文档 | 阅读目标 |
+|---|---|---|
+| 01 | [官方 README](https://github.com/earendil-works/pi/tree/v1.12.0) | 理解设计理念与 Package 组织 |
+| 02 | [How Pi Works](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/docs/how-pi-works.md) | 理解官方运行机制 |
+| 03 | [agent/types.ts](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/types.ts#L381-L535) | 认识核心数据结构 |
+| 04 | [agent/agent.ts](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent.ts#L385-L470) | 理解 Agent 对外接口 |
+| 05 | [agent/agent-loop.ts](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/src/agent-loop.ts#L172-L330) | 找到运行循环主干 |
+| 06 | [coding-agent/core/sdk.ts](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/sdk.ts#L396-L448) | 理解组件如何组装 |
+| 07 | [coding-agent/core/agent-session.ts](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/src/core/agent-session.ts#L2037-L2082) | 理解上层会话编排 |
+| 08 | [agent-loop.test.ts](https://github.com/earendil-works/pi/blob/v1.12.0/packages/agent/test/agent-loop.test.ts#L358-L452) | 理解如何独立测试 Agent Loop |
 
-1. 能力声明让模型知道可以请求什么，执行权限由宿主掌握。
-2. Harness 管理从模型决策到工具结果再到下一次决策的过程。
-3. 四个包分别给协议、循环、产品会话和显示提供独立的修改位置。
-4. 一条用户输入可以产生多轮响应，调用 ID 连接意图与证据。
-5. 评估完成度要同时看执行边界和答案依据。
+---
 
-### 15. 下一讲预告
+# 14. 本讲总结
 
-把刚画的箭头逐一换成函数。V1 只会回答，V2 发现工具，V3 尝试执行，V4 回填后继续，V5 用失败测试验证前四步。先猜一下，删掉哪一行，终端仍能显示工具执行成功，模型却读不到版本？
+本讲最重要的知识可以归纳为五点。
+
+**第一，Agent 的核心是持续决策与环境交互。**
+
+模型根据上下文生成动作，运行时执行动作，并将结果重新提供给模型。
+
+**第二，Pi 通过分层架构控制系统复杂度。**
+
+`pi-ai` 负责模型通信，`pi-agent-core` 负责通用执行机制，`pi-coding-agent` 负责应用编排，`pi-tui` 负责终端交互。
+
+**第三，Agent Loop 是整个运行时的核心。**
+
+理解模型请求、工具调用、结果回填和继续执行条件，就掌握了 Agent 运行机制的主干。
+
+**第四，事件系统让 Agent 的执行过程可以被观察。**
+
+界面、日志、扩展和自动化程序都可以利用运行事件了解任务状态。
+
+**第五，Agent 框架的设计质量很大程度上取决于抽象边界。**
+
+哪些能力应该进入内核，哪些能力应该由应用层负责，哪些能力应该通过扩展提供，是设计 Agent 框架时需要持续思考的问题。
+
+---
+
+# 15. 下一讲预告
+
+## 第 02 讲：从零实现一个最小 Agent
+
+下一讲将暂时离开庞大的源码工程，从一个空白 TypeScript 项目开始，逐步实现以下组件。
+
+```text
+mini-pi/
+├── types.ts          # 消息和工具类型
+├── model.ts          # 模拟大语言模型
+├── tools.ts          # 工具定义与执行
+├── agent-loop.ts     # Agent 主循环
+├── main.ts           # 程序入口
+└── agent.test.ts     # 自动化测试
+```
+
+通过五个渐进版本完成实现。
+
+| 版本 | 实现内容 | 需要解决的问题 |
+|---|---|---|
+| V1 | 普通 Chatbot | 如何完成一次模型调用？ |
+| V2 | 注册工具 | 如何让模型知道工具的存在？ |
+| V3 | 执行工具 | 如何将模型决策变成实际动作？ |
+| V4 | Agent Loop | 如何根据执行结果持续决策？ |
+| V5 | 状态与异常处理 | 如何避免无限循环以及处理执行失败？ |
+
+最终实现一个不依赖第三方 Agent 框架、可以离线测试的 Mini Agent。
+
+---
+
+**讲义审阅说明**
+
+本讲已对照 Pi `v1.12.0` 官方源码、文档和测试编写。教学示例与简化伪代码均用于解释运行机制，真实模型实验尚未实际执行。
+
+当前仅提供讲义审阅稿，未修改仓库文件。
 
 [进入第 02 讲 ↓](#lesson-02)
 
