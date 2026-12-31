@@ -1249,7 +1249,9 @@ export function getMcpToolExposure(config: McpServerConfig, toolName: string): M
 | 工具出现在清单里，调用超时 | 检查服务是否响应、超时和取消是否向下传递 | 标记未知，停止自动写入，不凭旧缓存给出通过 |
 | 工具调用成功，结果内容不充分 | 检查平台、数据版本、查询目标和证据时间 | 要求补证或重新评审 |
 
-**读码实验**　打开[项目覆盖测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/test/mcp-extension.test.ts#L57-L120)、[工具名匹配测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/test/mcp-extension.test.ts#L237-L263)和[结果转换测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/test/mcp-extension.test.ts#L337-L380)。假设整个服务为 hidden，`check_*` 匹配 deferred，`check_target` 精确配置 direct。预测 `check_target`、`check_region`、`update_target` 的可见性。精确名称优先，所以分别为 direct、deferred、hidden。多个通配模式都匹配时，按照首个匹配项处理。
+**读码实验**　打开[项目覆盖测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/test/mcp-extension.test.ts#L57-L120)、[工具名匹配测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/test/mcp-extension.test.ts#L237-L263)和[结果转换测试](https://github.com/earendil-works/pi/blob/v1.12.0/packages/coding-agent/test/mcp-extension.test.ts#L337-L380)。保持服务默认 hidden，按顺序加入 `check_*=deferred`、`check_prod_*=hidden` 两条规则，再把 `check_prod_target` 精确设为 direct。预测 `check_prod_target` 和 `check_prod_region` 的可见性。然后只交换两条通配规则的顺序，再预测一次。
+
+**参考推演**　第一次分别为 direct 和 deferred。第二次分别为 direct 和 hidden。精确键始终优先。对没有精确键的 `check_prod_region`，两条模式都能匹配，顺序决定最终采用哪条。若设计意图是隐藏生产查询，宽泛的通配项先出现就可能带来意料之外的暴露，应对真实服务端工具名称编写回归测试。
 
 在手册边上标注你会在哪一层记录诊断信息。加载日志应告诉你资源是否存在，连接日志能解释握手与服务状态，业务报告要包含查询目标和证据来源。不要在同一份日志中无差别打印所有网络请求头和凭据。
 
